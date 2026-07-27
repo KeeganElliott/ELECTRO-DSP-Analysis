@@ -352,6 +352,30 @@ def robust_scale(y):
     return (y - med) / (1.4826 * mad)
 
 
+def normalize_curve_for_plot(y):
+    """
+    Scale one physical curve to its own peak absolute magnitude for plotting.
+
+    MAD-based robust scaling is useful for analysis, but it can make a sparse
+    E curve with a near-zero baseline thousands of times taller than another
+    valid E curve on the shared plot axis. Peak-magnitude scaling preserves the
+    shape and sign of every curve while keeping all curves visible in the
+    normalized zoning plots. This function is plot-only and does not modify the
+    values used for zoning or feature extraction.
+    """
+    y = np.asarray(y, dtype=float)
+    finite = np.isfinite(y)
+
+    if not finite.any():
+        return np.full_like(y, np.nan, dtype=float)
+
+    peak_abs = np.nanmax(np.abs(y[finite]))
+    if not np.isfinite(peak_abs) or peak_abs < 1e-12:
+        return np.zeros_like(y, dtype=float)
+
+    return y / peak_abs
+
+
 def rolling_std(y, window=7):
     return (
         pd.Series(y)
@@ -756,7 +780,7 @@ def plot_zones(df: pd.DataFrame, n_zones: int, title="ELECTRO Export - Zoned Fie
             continue
 
         if PLOT_MEASUREMENT_MODE.lower() == "normalized":
-            y_plot = robust_scale(y)
+            y_plot = normalize_curve_for_plot(y)
         elif PLOT_MEASUREMENT_MODE.lower() == "raw":
             y_plot = y
         else:
@@ -779,13 +803,183 @@ def plot_zones(df: pd.DataFrame, n_zones: int, title="ELECTRO Export - Zoned Fie
         )
 
     plt.xlabel("Normalized distance (%)")
-    ylabel = "Robust-scaled measurement value" if PLOT_MEASUREMENT_MODE.lower() == "normalized" else "Measurement value (raw units)"
+    ylabel = (
+        "Per-curve normalized measurement (peak magnitude = 1)"
+        if PLOT_MEASUREMENT_MODE.lower() == "normalized"
+        else "Measurement value (raw units)"
+    )
     plt.ylabel(ylabel)
     plt.title(title)
     plt.grid(True, alpha=0.35)
     plt.legend(fontsize=8, ncol=2)
     plt.tight_layout()
     plt.show()
+    plt.close()
+
+
+def prompt_yes_no(prompt: str, default: bool = False) -> bool:
+    """Prompt for a yes/no response without changing any analysis data."""
+    suffix = "Y/n" if default else "y/N"
+    while True:
+        value = input(f"{prompt} [{suffix}]: ").strip().lower()
+        if not value:
+            return default
+        if value in {"y", "yes"}:
+            return True
+        if value in {"n", "no"}:
+            return False
+        print("Please enter 'y' or 'n'.")
+
+
+def display_zoning_plots(df_dp, df_derivative, df_hybrid, n_zones: int):
+    """Display all automatic zoning plots and optionally display them again."""
+    plot_specs = (
+        (df_dp, "ELECTRO Export - DP Zones - All Measurements"),
+        (df_derivative, "ELECTRO Export - Derivative Zones - All Measurements"),
+        (df_hybrid, "ELECTRO Export - Hybrid Zones - All Measurements"),
+    )
+
+    while True:
+        for zoned_df, title in plot_specs:
+            plot_zones(zoned_df, n_zones, title=title)
+
+        if not prompt_yes_no("Would you like to view the zoning plots again"):
+            return
+
+
+def _print_zone_ranges(zone_edges_percent):
+    print("\nCurrent zone percentage ranges:")
+    for zone_index in range(len(zone_edges_percent) - 1):
+        print(
+            f"  {zone_index + 1}. Zone {zone_index + 1}: "
+            f"{zone_edges_percent[zone_index]:.2f}% to "
+            f"{zone_edges_percent[zone_index + 1]:.2f}%"
+        )
+
+
+def _prompt_percentage(prompt: str, current_value: float) -> float:
+    while True:
+        raw = input(f"{prompt} [{current_value:.2f}]: ").strip()
+        if not raw:
+            return float(current_value)
+        try:
+            value = float(raw)
+        except ValueError:
+            print("Enter a numeric percentage from 0 to 100.")
+            continue
+        if 0.0 <= value <= 100.0:
+            return value
+        print("Percentage must be between 0 and 100.")
+
+
+def prompt_manual_zoning(selected_df: pd.DataFrame, n_zones: int, selected_method: str):
+    """
+    Optionally edit zone percentage ranges and preview every accepted edit.
+
+    Adjacent zones share boundaries. For example, changing the start of Zone 2
+    also changes the end of Zone 1. The returned dataframe is a new zoned copy;
+    the automatic zoning dataframes and existing output files are untouched.
+    """
+    if not prompt_yes_no("Would you like to manually zone the selected plot"):
+        return selected_df, selected_method
+
+    zone_edges = list(
+        map(float, selected_df.attrs.get("zone_edges_percent", ZONE_EDGES_PERCENT))
+    )
+    if len(zone_edges) != n_zones + 1:
+        raise ValueError(
+            f"Expected {n_zones + 1} zone edges, received {len(zone_edges)}."
+        )
+
+    manual_df = selected_df.copy()
+    manual_df.attrs = selected_df.attrs.copy()
+
+    print(
+        "\nManual zoning is enabled. Adjacent zones share percentage boundaries; "
+        "changing one zone can therefore resize its neighbor. Zone 1 must begin "
+        "at 0%, and the final zone must end at 100%."
+    )
+
+    while True:
+        _print_zone_ranges(zone_edges)
+        raw_zone = input(
+            f"\nEnter the zone number to alter (1-{n_zones}), "
+            "or press Enter when finished: "
+        ).strip().lower()
+
+        if raw_zone in {"", "done", "d", "finish", "f"}:
+            break
+
+        try:
+            zone_number = int(raw_zone)
+        except ValueError:
+            print(f"Enter a zone number from 1 to {n_zones}, or press Enter to finish.")
+            continue
+
+        if not 1 <= zone_number <= n_zones:
+            print(f"Zone number must be between 1 and {n_zones}.")
+            continue
+
+        start_index = zone_number - 1
+        end_index = zone_number
+        proposed_edges = zone_edges.copy()
+
+        if zone_number == 1:
+            print("Zone 1 always starts at 0.00%; only its ending percentage can change.")
+        else:
+            proposed_edges[start_index] = _prompt_percentage(
+                f"New starting percentage for Zone {zone_number}",
+                zone_edges[start_index],
+            )
+
+        if zone_number == n_zones:
+            print(f"Zone {n_zones} always ends at 100.00%; only its starting percentage can change.")
+        else:
+            proposed_edges[end_index] = _prompt_percentage(
+                f"New ending percentage for Zone {zone_number}",
+                zone_edges[end_index],
+            )
+
+        if any(
+            proposed_edges[index] >= proposed_edges[index + 1]
+            for index in range(len(proposed_edges) - 1)
+        ):
+            print(
+                "The proposed range was not applied. All zone boundaries must "
+                "remain in strictly increasing order."
+            )
+            continue
+
+        zone_edges = proposed_edges
+        manual_df = apply_zone_edges_to_df(
+            selected_df.copy(),
+            zone_edges,
+            n_zones,
+            method_name=f"{selected_method}_manual",
+        )
+        plot_zones(
+            manual_df,
+            n_zones,
+            title=(
+                "ELECTRO Export - Manually Adjusted "
+                f"{selected_method.title()} Zones - All Measurements"
+            ),
+        )
+
+        if prompt_yes_no("Would you like to view this manually zoned plot again"):
+            plot_zones(
+                manual_df,
+                n_zones,
+                title=(
+                    "ELECTRO Export - Manually Adjusted "
+                    f"{selected_method.title()} Zones - All Measurements"
+                ),
+            )
+
+    final_method = f"{selected_method}_manual"
+    print(f"\nManual zoning accepted. Final zoning method: {final_method}")
+    _print_zone_ranges(zone_edges)
+    return manual_df, final_method
 
 
 def prompt_zone_labels(n_zones: int):
@@ -1251,22 +1445,11 @@ def main(export_file=None, output_dir=None):
         N_ZONES
     )
 
-    plot_zones(
-        df_dp,
-        N_ZONES,
-        title="ELECTRO Export - DP Zones - All Measurements"
-    )
+    display_zoning_plots(df_dp, df_derivative, df_hybrid, N_ZONES)
 
-    plot_zones(
-        df_derivative,
-        N_ZONES,
-        title="ELECTRO Export - Derivative Zones - All Measurements"
-    )
-
-    plot_zones(
-        df_hybrid,
-        N_ZONES,
-        title="ELECTRO Export - Hybrid Zones - All Measurements"
+    print(
+        "\nAfter selecting an automatic zoning method, you can optionally "
+        "alter any zone's start/end percentage and preview the revised plot."
     )
 
     while True:
@@ -1295,6 +1478,12 @@ def main(export_file=None, output_dir=None):
         )
 
     print(f"\nSelected zoning method: {selected_method}")
+
+    selected_df, selected_method = prompt_manual_zoning(
+        selected_df,
+        N_ZONES,
+        selected_method,
+    )
 
     zone_labels = prompt_zone_labels(N_ZONES)
 

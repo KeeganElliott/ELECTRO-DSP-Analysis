@@ -122,7 +122,10 @@ SCRIPT_CANDIDATES = {
     "solidworks": ["solidworks_geometry.py"],
     "electro_geometry": ["electro_geometry.py"],
     "creepage": ["creepage.py", "pdf.py"],
-    "tier1": ["tier1.py"],
+    # Prefer the attached/revised Tier 1 analyzer when Windows has retained the
+    # download suffix. This prevents an older sibling named ``tier1.py`` from
+    # silently bypassing plot replay and manual zoning.
+    "tier1": ["tier1(1).py", "tier1.py"],
     "simulation": ["electro_automation.py"],
 }
 
@@ -358,6 +361,21 @@ MANUALLY_EDITABLE_DESIGN_FEATURES = [
     ("voltage_rating_kv", "Regular/rated operating voltage (kV)"),
     ("bil_voltage_kv", "Rated BIL voltage (kV)"),
 ]
+
+# Keep historical design-profile keys synchronized when option 6 changes a
+# voltage rating.  Older profiles/helper scripts may still read these aliases.
+VOLTAGE_RATING_PROFILE_ALIASES = {
+    "voltage_rating_kv": (
+        "rated_voltage_kv",
+        "regular_voltage_rating_kv",
+        "nominal_voltage_kv",
+    ),
+    "bil_voltage_kv": (
+        "rated_bil_voltage_kv",
+        "basic_impulse_level_kv",
+        "bil_rating_kv",
+    ),
+}
 
 # Current and legacy collection scripts have used several equivalent names.
 # The compact vector exposes only the canonical name on the left. Matching is
@@ -1325,7 +1343,7 @@ def compact_feature_dictionary() -> pd.DataFrame:
         }:
             collection_source = (
                 "electro_geometry.py segment extraction; optional 20-700-000 "
-                "shield/shell diameter correction"
+                "or 20-710-000 shield/shell diameter correction"
             )
         elif family in {"e_stress", "q_stress", "dsp"}:
             collection_source = "tier1.py simulation export analysis"
@@ -1504,12 +1522,25 @@ def read_electro_geometry_output(path: Path) -> dict[str, Any]:
 def collect_electro_geometry_from_segments(
     state: dict[str, Any],
     apply_20_700_diameter_correction: bool = False,
+    apply_20_710_diameter_correction: bool = False,
 ) -> None:
+    if apply_20_700_diameter_correction and apply_20_710_diameter_correction:
+        raise ValueError(
+            "Select only one diameter-correction workflow: 20-700-000 or "
+            "20-710-000."
+        )
+
     design_id, design = get_active_design(state); folder = design_folder(design_id)
     if apply_20_700_diameter_correction:
         print(
             "\nWARNING: The shield/shell diameter correction was developed for "
             f"20-700-000. Active design: '{design_id}'. Verify that the formula "
+            "is appropriate before using the result."
+        )
+    elif apply_20_710_diameter_correction:
+        print(
+            "\nWARNING: The shield/shell diameter correction was developed for "
+            f"20-710-000. Active design: '{design_id}'. Verify that the formula "
             "is appropriate before using the result."
         )
 
@@ -1518,6 +1549,7 @@ def collect_electro_geometry_from_segments(
         folder,
         main_kwargs={
             "apply_20_700_diameter_correction": apply_20_700_diameter_correction,
+            "apply_20_710_diameter_correction": apply_20_710_diameter_correction,
         },
     )
     out = folder / "electro_simple_ref_features.csv"
@@ -1527,25 +1559,35 @@ def collect_electro_geometry_from_segments(
 
 
 def collect_electro_geometry(state: dict[str, Any]) -> None:
-    """Route option 4 to ordinary or 20-700-000-corrected extraction."""
+    """Ask which option-4 geometry workflow to run, then launch it."""
     print("\nELECTRO segment-geometry workflow")
     print("---------------------------------")
     print("1. Standard segment-geometry extraction")
     print("2. 20-700-000 extraction with corrected shield and shell diameters")
+    print("3. 20-710-000 extraction with corrected shield and shell diameters")
     print("0. Cancel")
 
     while True:
-        choice = input("Choose 1, 2, or 0: ").strip()
+        choice = input("Choose the geometry feature to use (1, 2, 3, or 0): ").strip()
         if choice == "1":
-            collect_electro_geometry_from_segments(state, False)
+            collect_electro_geometry_from_segments(state)
             return
         if choice == "2":
-            collect_electro_geometry_from_segments(state, True)
+            collect_electro_geometry_from_segments(
+                state,
+                apply_20_700_diameter_correction=True,
+            )
+            return
+        if choice == "3":
+            collect_electro_geometry_from_segments(
+                state,
+                apply_20_710_diameter_correction=True,
+            )
             return
         if choice == "0":
             print("ELECTRO geometry workflow cancelled.")
             return
-        print("Invalid selection. Enter 1, 2, or 0.")
+        print("Invalid selection. Enter 1, 2, 3, or 0.")
 
 
 def _row_first_value(row: pd.Series, *names: str) -> Any:
@@ -1775,7 +1817,13 @@ def edit_manual_design_features(state: dict[str, Any]) -> None:
         design[key] = prompt_optional_float(label, current)
         changed = True
 
-        if key == "top_creepage_distance_mm":
+        if key in VOLTAGE_RATING_PROFILE_ALIASES:
+            # Store the canonical model-ready value and refresh legacy aliases
+            # so every downstream workflow sees the manual option-6 edit.
+            for alias in VOLTAGE_RATING_PROFILE_ALIASES[key]:
+                design[alias] = design[key]
+            design["voltage_rating_collection_method"] = "manual override"
+        elif key == "top_creepage_distance_mm":
             value = clean_value(design[key])
             design["top_creepage_distance_in"] = (
                 None if value is None else float(value) / MM_PER_INCH
@@ -1857,7 +1905,9 @@ def process_export_and_append(state: dict[str, Any]) -> None:
 
     tier1_output = folder / "tier1_input_vector.csv"
 
-    # Prefer the feature dictionary returned directly by tier1.main().
+    # Prefer the feature dictionary returned directly by tier1.main(). Manual
+    # plot re-viewing and manual zone previews occur before this return, so the
+    # existing append path remains a single append and never clears prior rows.
     if isinstance(tier1_features, dict):
         features = {
             key: clean_value(value)
