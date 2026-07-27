@@ -15,8 +15,10 @@ MIN_ALIGNMENT_TOLERANCE = 5.0
 SHIELD_LENGTH_TOLERANCE_FRACTION = 0.04
 SHELL_DIAMETER_TOLERANCE_FRACTION = 0.08
 
-# Diameter correction currently validated only for the 20-700-000 design.
-DIAMETER_CORRECTION_REFERENCE_MM = 63.5
+# Design-specific base conductor diameters used by the segment-diameter
+# correction workflow.
+DIAMETER_CORRECTION_REFERENCE_MM = 63.5  # 20-700-000: 2.5 in
+DIAMETER_CORRECTION_710_REFERENCE_MM = 50.8  # 20-710-000: 2.0 in
 CONDUCTOR_1_5_IN_MM = 38.1
 CONDUCTOR_3_5_IN_MM = 88.9
 CONDUCTOR_MATCH_TOLERANCE_MM = 7.0
@@ -97,7 +99,12 @@ class ElectroAPI:
 
 def prompt_segment_id(label):
     while True:
-        value = input(f"Enter the segment ID for {label}: ").strip()
+        value = input(
+            f"Enter the segment ID for {label} (or 'na' to skip): "
+        ).strip()
+        if value.lower() == "na":
+            print(f"Skipping {label}; dependent measurements will be set to 0.")
+            return None
         try:
             seg_id = int(value)
             if seg_id <= 0:
@@ -105,7 +112,33 @@ def prompt_segment_id(label):
                 continue
             return seg_id
         except ValueError:
-            print("Please enter a valid integer segment ID.")
+            print("Please enter a valid integer segment ID or 'na'.")
+
+
+def read_optional_reference(api, segment_id, reference_name):
+    """Read a segment unless the user selected the 'na' skip option."""
+    if segment_id is None:
+        return None
+    return api.get_reference_geometry_from_segment(segment_id, reference_name)
+
+
+def skipped_relationship(side, alignment_tolerance=0.0):
+    """Provide zero measurements when a relationship cannot be computed."""
+    return {
+        "side": side,
+        "shield_x": 0.0,
+        "shield_y": 0.0,
+        "shell_x": 0.0,
+        "shell_y": 0.0,
+        "global_delta_x": 0.0,
+        "global_delta_y": 0.0,
+        "outward_delta_x": 0.0,
+        "outward_delta_y": 0.0,
+        "distance": 0.0,
+        "alignment_tolerance": float(alignment_tolerance),
+        "relation_code": 0,
+        "relation_label": "Not computed (required segment entered as na)",
+    }
 
 
 def point_at_y_extreme(geometry, extreme):
@@ -247,6 +280,8 @@ def compute_physical_relationship(
     }
 
 def print_reference(data):
+    if data is None:
+        return "skipped (na)"
     return (
         f"ID={data['segment_id']} | {data['type']} | "
         f"midpoint=({data['x']:.6f}, {data['y']:.6f}) | "
@@ -326,10 +361,72 @@ def calculate_20_700_000_corrected_diameters(
     }
 
 
-def main(apply_20_700_diameter_correction=False):
+def calculate_20_710_000_corrected_diameters(
+    conductor_diameter_mm,
+    shield_diameter_collected_mm,
+    shell_mean_diameter_collected_mm,
+):
+    """Return corrected shield and shell diameters for design 20-710-000.
+
+    The standard 710 conductor is 2.0 in (50.8 mm). The collected shield and
+    shell diameters are increased when the extracted conductor is smaller than
+    the base conductor and decreased when it is larger. An unchanged 2.0 in
+    conductor produces a zero correction.
+    """
+    conductor_diameter_mm = float(conductor_diameter_mm)
+    shield_diameter_collected_mm = float(shield_diameter_collected_mm)
+    shell_mean_diameter_collected_mm = float(shell_mean_diameter_collected_mm)
+
+    correction_mm = abs(
+        DIAMETER_CORRECTION_710_REFERENCE_MM - conductor_diameter_mm
+    )
+    if conductor_diameter_mm < DIAMETER_CORRECTION_710_REFERENCE_MM:
+        correction_sign = 1.0
+    elif conductor_diameter_mm > DIAMETER_CORRECTION_710_REFERENCE_MM:
+        correction_sign = -1.0
+    else:
+        correction_sign = 0.0
+
+    corrected_shield_mm = (
+        shield_diameter_collected_mm + correction_sign * correction_mm
+    )
+    corrected_shell_mm = (
+        shell_mean_diameter_collected_mm + correction_sign * correction_mm
+    )
+    if corrected_shield_mm <= 0 or corrected_shell_mm <= 0:
+        raise ValueError(
+            "The 20-710-000 correction produced a non-positive diameter. "
+            "Verify the selected origin, conductor, shield, and shell segments."
+        )
+
+    return {
+        "shield_diameter_mm": corrected_shield_mm,
+        "shell_mean_diameter_mm": corrected_shell_mm,
+        "shield_diameter_segment_raw_mm": shield_diameter_collected_mm,
+        "shell_mean_diameter_segment_raw_mm": shell_mean_diameter_collected_mm,
+        "diameter_correction_mm": correction_mm,
+        "diameter_correction_sign": int(correction_sign),
+        "diameter_correction_conductor_nominal_mm": (
+            DIAMETER_CORRECTION_710_REFERENCE_MM
+        ),
+        "diameter_correction_conductor_nominal_label": "2.0 in",
+        "diameter_calculation_method": "20-710-000 segment-diameter correction",
+    }
+
+
+def main(
+    apply_20_700_diameter_correction=False,
+    apply_20_710_diameter_correction=False,
+):
+    if apply_20_700_diameter_correction and apply_20_710_diameter_correction:
+        raise ValueError(
+            "Select only one diameter correction workflow: 20-700-000 or "
+            "20-710-000."
+        )
+
     print("\nELECTRO geometry extraction by segment ID")
     print("-----------------------------------------")
-    print("Enter six ELECTRO segment IDs:")
+    print("Enter six ELECTRO segment IDs (enter 'na' to skip any reference):")
     print("  1. origin")
     print("  2. conductor")
     print("  3. shield")
@@ -354,6 +451,13 @@ def main(apply_20_700_diameter_correction=False):
         print("This correction is currently intended only for the 20-700-000 design.")
         print("  1.5 in conductor: add |63.5 mm - conductor diameter|")
         print("  3.5 in conductor: subtract |63.5 mm - conductor diameter|")
+    elif apply_20_710_diameter_correction:
+        print()
+        print("IMPORTANT: 20-710-000 diameter correction is enabled.")
+        print("This correction is currently intended only for the 20-710-000 design.")
+        print("  Base conductor: 2.0 in (50.8 mm)")
+        print("  Conductor below 50.8 mm: add |50.8 mm - conductor diameter|")
+        print("  Conductor above 50.8 mm: subtract |50.8 mm - conductor diameter|")
     print()
 
     api = ElectroAPI()
@@ -366,35 +470,65 @@ def main(apply_20_700_diameter_correction=False):
     upper_shell_id = prompt_segment_id("top shell/shed")
     lower_shell_id = prompt_segment_id("bottom shell/shed")
 
-    origin = api.get_reference_geometry_from_segment(origin_id, "origin")
-    conductor = api.get_reference_geometry_from_segment(conductor_id, "conductor")
-    shield = api.get_reference_geometry_from_segment(shield_id, "shield")
-    largest_shell = api.get_reference_geometry_from_segment(
+    origin = read_optional_reference(api, origin_id, "origin")
+    conductor = read_optional_reference(api, conductor_id, "conductor")
+    shield = read_optional_reference(api, shield_id, "shield")
+    largest_shell = read_optional_reference(
+        api,
         largest_shell_id,
         "largest_diameter_shell",
     )
-    upper_shell = api.get_reference_geometry_from_segment(
+    upper_shell = read_optional_reference(
+        api,
         upper_shell_id,
         "upper_shell",
     )
-    lower_shell = api.get_reference_geometry_from_segment(
+    lower_shell = read_optional_reference(
+        api,
         lower_shell_id,
         "lower_shell",
     )
 
-    conductor_diameter = 2.0 * abs(conductor["x"] - origin["x"])
-    conductor_length = origin["y_span"]
-    shield_diameter_collected = 2.0 * abs(shield["x"] - origin["x"])
-    shield_length = shield["y_span"]
+    conductor_diameter = (
+        2.0 * abs(conductor["x"] - origin["x"])
+        if conductor is not None and origin is not None
+        else 0.0
+    )
+    conductor_length = (
+        origin["y_span"]
+        if conductor is not None and origin is not None
+        else 0.0
+    )
+    shield_diameter_collected = (
+        2.0 * abs(shield["x"] - origin["x"])
+        if shield is not None and origin is not None
+        else 0.0
+    )
+    shield_length = shield["y_span"] if shield is not None else 0.0
 
-    shell_outer_x = largest_shell["x_max"]
-    shell_diameter_collected = 2.0 * abs(
-        shell_outer_x - origin["x"]
+    shell_outer_x = largest_shell["x_max"] if largest_shell is not None else 0.0
+    shell_diameter_collected = (
+        2.0 * abs(shell_outer_x - origin["x"])
+        if largest_shell is not None and origin is not None
+        else 0.0
     )
 
     diameter_correction_features = {}
-    if apply_20_700_diameter_correction:
+    correction_inputs_available = (
+        conductor_diameter > 0.0
+        and shield_diameter_collected > 0.0
+        and shell_diameter_collected > 0.0
+    )
+    if apply_20_700_diameter_correction and correction_inputs_available:
         diameter_correction_features = calculate_20_700_000_corrected_diameters(
+            conductor_diameter,
+            shield_diameter_collected,
+            shell_diameter_collected,
+        )
+        shield_diameter = diameter_correction_features["shield_diameter_mm"]
+        shell_diameter = diameter_correction_features["shell_mean_diameter_mm"]
+    elif apply_20_710_diameter_correction and correction_inputs_available:
+        diameter_correction_features = calculate_20_710_000_corrected_diameters(
             conductor_diameter,
             shield_diameter_collected,
             shell_diameter_collected,
@@ -404,30 +538,43 @@ def main(apply_20_700_diameter_correction=False):
     else:
         shield_diameter = shield_diameter_collected
         shell_diameter = shell_diameter_collected
+        if (
+            (apply_20_700_diameter_correction or apply_20_710_diameter_correction)
+            and not correction_inputs_available
+        ):
+            print(
+                "Diameter correction skipped because one or more required "
+                "segments were entered as 'na'; affected diameters remain 0."
+            )
 
-    shield_upper_point = point_at_y_extreme(shield, "max")
-    shield_lower_point = point_at_y_extreme(shield, "min")
-    upper_shell_point = point_at_y_extreme(upper_shell, "max")
-    lower_shell_point = point_at_y_extreme(lower_shell, "min")
-
-    alignment_tolerance = calculate_alignment_tolerance(
-        shield_length=shield_length,
-        shell_diameter=shell_diameter,
+    alignment_tolerance = (
+        calculate_alignment_tolerance(
+            shield_length=shield_length,
+            shell_diameter=shell_diameter,
+        )
+        if shield is not None and largest_shell is not None and origin is not None
+        else 0.0
     )
 
-    upper_relationship = compute_physical_relationship(
-        shield_upper_point,
-        upper_shell_point,
-        side="upper",
-        alignment_tolerance=alignment_tolerance,
-    )
+    if shield is not None and upper_shell is not None:
+        upper_relationship = compute_physical_relationship(
+            point_at_y_extreme(shield, "max"),
+            point_at_y_extreme(upper_shell, "max"),
+            side="upper",
+            alignment_tolerance=alignment_tolerance,
+        )
+    else:
+        upper_relationship = skipped_relationship("upper", alignment_tolerance)
 
-    lower_relationship = compute_physical_relationship(
-        shield_lower_point,
-        lower_shell_point,
-        side="lower",
-        alignment_tolerance=alignment_tolerance,
-    )
+    if shield is not None and lower_shell is not None:
+        lower_relationship = compute_physical_relationship(
+            point_at_y_extreme(shield, "min"),
+            point_at_y_extreme(lower_shell, "min"),
+            side="lower",
+            alignment_tolerance=alignment_tolerance,
+        )
+    else:
+        lower_relationship = skipped_relationship("lower", alignment_tolerance)
 
     # Canonical output names match the centralized compact-vector schema.
     # Every ELECTRO coordinate-derived distance is expressed in millimetres.
@@ -435,22 +582,22 @@ def main(apply_20_700_diameter_correction=False):
         # Persist the manually selected ELECTRO segment IDs so the centralized
         # application can store them with the active design profile and display
         # them later under "Review active design".
-        "origin_segment_id": origin_id,
-        "conductor_segment_id": conductor_id,
-        "shield_segment_id": shield_id,
-        "largest_diameter_shell_segment_id": largest_shell_id,
-        "top_shed_segment_id": upper_shell_id,
-        "bottom_shed_segment_id": lower_shell_id,
+        "origin_segment_id": origin_id or 0,
+        "conductor_segment_id": conductor_id or 0,
+        "shield_segment_id": shield_id or 0,
+        "largest_diameter_shell_segment_id": largest_shell_id or 0,
+        "top_shed_segment_id": upper_shell_id or 0,
+        "bottom_shed_segment_id": lower_shell_id or 0,
 
         "conductor_diameter_mm": conductor_diameter,
         "conductor_length_mm": conductor_length,
         "shield_diameter_mm": shield_diameter,
         "shield_length_mm": shield_length,
         "shell_mean_diameter_mm": shell_diameter,
-        "shield_y_max_mm": shield["y_max"],
-        "shield_y_min_mm": shield["y_min"],
-        "top_shed_y_max_mm": upper_shell["y_max"],
-        "bottom_shed_y_min_mm": lower_shell["y_min"],
+        "shield_y_max_mm": shield["y_max"] if shield is not None else 0.0,
+        "shield_y_min_mm": shield["y_min"] if shield is not None else 0.0,
+        "top_shed_y_max_mm": upper_shell["y_max"] if upper_shell is not None else 0.0,
+        "bottom_shed_y_min_mm": lower_shell["y_min"] if lower_shell is not None else 0.0,
         "shell_outer_x_max_mm": shell_outer_x,
         "shield_shed_alignment_tolerance_mm": alignment_tolerance,
 
@@ -510,6 +657,9 @@ def main(apply_20_700_diameter_correction=False):
             "x_span_mm", "y_span_mm", "x_min_mm", "x_max_mm", "y_min_mm", "y_max_mm",
         ])
         for key, data in references.items():
+            if data is None:
+                writer.writerow([key, 0, "skipped", 0, 0, 0, 0, 0, 0, 0, 0])
+                continue
             writer.writerow([
                 key, data["segment_id"], data["type"], data["x"], data["y"],
                 data["x_span"], data["y_span"], data["x_min"], data["x_max"],
