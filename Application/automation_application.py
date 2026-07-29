@@ -1257,15 +1257,15 @@ def build_compact_model_ready(master: pd.DataFrame) -> pd.DataFrame:
 
     explicit_shield = _coalesced_series(semantic, "shield_present")
     explicit_shield_text = explicit_shield.astype("string").str.lower()
-    compact["shield_present"] = np.where(
-        explicit_shield_text.isin({"0", "false", "no", "n"}),
-        0,
-        np.where(
-            explicit_shield_text.isin({"1", "true", "yes", "y"}),
-            1,
-            shield_diameter.notna().astype(int),
-        ),
-    )
+    shield_present = pd.Series(np.nan, index=semantic.index, dtype="float64")
+    shield_present.loc[explicit_shield_text.isin({"0", "false", "no", "n"})] = 0
+    shield_present.loc[explicit_shield_text.isin({"1", "true", "yes", "y"})] = 1
+    # A measured diameter proves that a shield is present. A blank caused by an
+    # ``na`` segment does not prove physical absence, so it must remain blank
+    # rather than being converted into a false zero.
+    inferred_present = explicit_shield.isna() & shield_diameter.notna()
+    shield_present.loc[inferred_present] = 1
+    compact["shield_present"] = shield_present
     compact["total_creepage_distance_mm"] = top_creepage.add(bottom_creepage, fill_value=0)
     compact.loc[top_creepage.isna() & bottom_creepage.isna(), "total_creepage_distance_mm"] = np.nan
     compact["conductor_to_shield_radial_clearance_mm"] = (shield_diameter - conductor_diameter) / 2.0
@@ -1516,6 +1516,60 @@ def read_electro_geometry_output(path: Path) -> dict[str, Any]:
                 source_name = row[0].strip()
                 mapped = name_map.get(source_name, source_name)
                 features[mapped] = clean_value(row[1])
+
+    # New extractor versions write skipped segment values as blanks. Normalize
+    # legacy skip sentinels as well, then blank every measurement that depends
+    # on the unavailable reference so a placeholder zero cannot enter a vector.
+    segment_dependencies = {
+        "origin_segment_id": {
+            "conductor_diameter_mm", "conductor_length_mm",
+            "shield_diameter_mm", "shell_mean_diameter_mm",
+            "shield_diameter_segment_raw_mm",
+            "shell_mean_diameter_segment_raw_mm",
+        },
+        "conductor_segment_id": {
+            "conductor_diameter_mm", "conductor_length_mm",
+        },
+        "shield_segment_id": {
+            "shield_diameter_mm", "shield_length_mm",
+            "shield_diameter_segment_raw_mm",
+            "shield_y_max_mm", "shield_y_min_mm",
+            "shield_shed_alignment_tolerance_mm",
+            "top_shed_global_delta_x_mm", "top_shed_global_delta_y_mm",
+            "top_shed_outward_delta_x_mm", "top_shed_outward_delta_y_mm",
+            "top_bulb_distance_to_nearest_shed_mm",
+            "top_shield_to_shed_relation_code",
+            "bottom_shed_global_delta_x_mm", "bottom_shed_global_delta_y_mm",
+            "bottom_shed_outward_delta_x_mm", "bottom_shed_outward_delta_y_mm",
+            "bottom_bulb_distance_to_nearest_shed_mm",
+            "bottom_shield_to_shed_relation_code",
+        },
+        "largest_diameter_shell_segment_id": {
+            "shell_mean_diameter_mm", "shell_mean_diameter_segment_raw_mm",
+            "shell_outer_x_max_mm",
+        },
+        "top_shed_segment_id": {
+            "top_shed_y_max_mm",
+            "top_shed_global_delta_x_mm", "top_shed_global_delta_y_mm",
+            "top_shed_outward_delta_x_mm", "top_shed_outward_delta_y_mm",
+            "top_bulb_distance_to_nearest_shed_mm",
+            "top_shield_to_shed_relation_code",
+        },
+        "bottom_shed_segment_id": {
+            "bottom_shed_y_min_mm",
+            "bottom_shed_global_delta_x_mm", "bottom_shed_global_delta_y_mm",
+            "bottom_shed_outward_delta_x_mm", "bottom_shed_outward_delta_y_mm",
+            "bottom_bulb_distance_to_nearest_shed_mm",
+            "bottom_shield_to_shed_relation_code",
+        },
+    }
+    for segment_field, dependent_fields in segment_dependencies.items():
+        segment_value = clean_value(features.get(segment_field))
+        if segment_value in {None, 0, 0.0}:
+            features[segment_field] = None
+            for field in dependent_fields:
+                if field in features:
+                    features[field] = None
     return features
 
 

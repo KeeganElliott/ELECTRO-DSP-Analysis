@@ -207,6 +207,10 @@ LABEL_SOURCE_ALIASES = {"label_source", "label_provenance", "label_origin", "lab
 TRUE_LABEL_SOURCES = {
     "confirmed",
     "confirmed_borderline",
+    # Legacy perspective-neutral assumed label. It participates in both
+    # perspective-specific scenarios and the loose scenario without favoring
+    # either physical interpretation.
+    "assumed_perspective_0",
     "assumed_perspective_1",
     "assumed_perspective_2",
     # Older/partially completed vectors may contain a pass/fail value without
@@ -391,6 +395,37 @@ def create_run_output_directory(parent_directory: str | Path) -> Path:
     return candidate
 
 
+def write_main_deliverables(
+    run_directory: str | Path,
+    report_text: str,
+    model_metrics: pd.DataFrame,
+    candidate_metrics: pd.DataFrame,
+    oof_predictions: pd.DataFrame,
+    importance: pd.DataFrame,
+    surrogate_metrics: pd.DataFrame | None,
+) -> Path:
+    """Write the focused evaluation set inside a completed training run."""
+    destination = Path(run_directory) / "main deliverables"
+    destination.mkdir(parents=True, exist_ok=True)
+    (destination / "training_report.json").write_text(
+        report_text,
+        encoding="utf-8",
+    )
+    model_metrics.to_csv(destination / "model_metrics.csv", index=False)
+    candidate_metrics.to_csv(
+        destination / "all_candidate_metrics.csv",
+        index=False,
+    )
+    oof_predictions.to_csv(destination / "oof_predictions.csv", index=False)
+    importance.to_csv(destination / "permutation_importance.csv", index=False)
+    if surrogate_metrics is not None:
+        surrogate_metrics.to_csv(
+            destination / "surrogate_metrics.csv",
+            index=False,
+        )
+    return destination
+
+
 def normalize_label_source(series: pd.Series, label_present: pd.Series) -> pd.Series:
     """Normalize label provenance without discarding valid pass/fail labels.
 
@@ -409,6 +444,9 @@ def normalize_label_source(series: pd.Series, label_present: pd.Series) -> pd.Se
         "assumed": "assumed_perspective_1", "inferred": "assumed_perspective_1",
         "assumed_stress_rule": "assumed_perspective_1",
         "stress_rule": "assumed_perspective_1",
+        "assumed_perspective_0": "assumed_perspective_0",
+        "perspective_0": "assumed_perspective_0",
+        "assumed_neutral": "assumed_perspective_0",
         "assumed_perspective_1": "assumed_perspective_1",
         "perspective_1": "assumed_perspective_1",
         "assumed_internal_stress": "assumed_perspective_1",
@@ -441,7 +479,7 @@ def normalize_label_source(series: pd.Series, label_present: pd.Series) -> pd.Se
         raise ValueError(
             "Labeled rows have unsupported nonblank label_source values: " + join_text(bad)
             + ". Supported values are confirmed, confirmed_borderline, "
-            "assumed_perspective_1, assumed_perspective_2, "
+            "assumed_perspective_0, assumed_perspective_1, assumed_perspective_2, "
             "suspect_simulation, or blank."
         )
     return text
@@ -1927,11 +1965,19 @@ def train(args):
     scenario_masks = {
         "perspective_1_internal_priority": sources.isin(
             CONFIRMED_LABEL_SOURCES
-            | {"unspecified_labeled", "assumed_perspective_1"}
+            | {
+                "unspecified_labeled",
+                "assumed_perspective_0",
+                "assumed_perspective_1",
+            }
         ).to_numpy(),
         "perspective_2_surface_priority": sources.isin(
             CONFIRMED_LABEL_SOURCES
-            | {"unspecified_labeled", "assumed_perspective_2"}
+            | {
+                "unspecified_labeled",
+                "assumed_perspective_0",
+                "assumed_perspective_2",
+            }
         ).to_numpy(),
         "loose_equal_weight": np.ones(len(confirmed), dtype=bool),
     }
@@ -2109,6 +2155,7 @@ def train(args):
         "label_weights": {
             "confirmed": 1.0,
             "confirmed_borderline": cfg.borderline_confirmed_label_weight,
+            "assumed_perspective_0": cfg.assumed_label_weight,
             "assumed_perspective_1": cfg.assumed_label_weight,
             "assumed_perspective_2": cfg.assumed_label_weight,
         },
@@ -2149,7 +2196,19 @@ def train(args):
             cfg.future_optimizer,
         ],
     }
-    (output / "training_report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    report_text = json.dumps(report, indent=2, default=str)
+    (output / "training_report.json").write_text(report_text, encoding="utf-8")
+    # Preserve the complete artifact set in the run root for compatibility,
+    # while collecting the routine evaluation files in one focused folder.
+    main_deliverables = write_main_deliverables(
+        output,
+        report_text,
+        confirmed_metrics,
+        confirmed_candidate_metrics,
+        oof,
+        importance,
+        None if surrogate is None else surrogate.validation,
+    )
     print("\nCombined-label model ranking (out-of-fold):")
     print(confirmed_metrics[[
         "model", "family", "confirmed_false_passes", "confirmed_fail_recall",
@@ -2158,6 +2217,7 @@ def train(args):
     ]].to_string(index=False))
     print(f"\nSelected: {best_name} at pass threshold {best_threshold:.3f}")
     print(f"Saved training artifacts to {output.resolve()}")
+    print(f"Main evaluation deliverables: {main_deliverables.resolve()}")
     if not args.skip_assistance:
         interactive_design_assistance(bundle, df, output)
 
