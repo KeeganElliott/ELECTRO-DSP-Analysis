@@ -1,0 +1,17 @@
+# Generated simulation results
+electro_results/
+
+# Collected datasets
+ELECTRO_Data_Collected/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Virtual environments
+.venv/
+venv/
+
+# Miscellaneous
+.DS_Store
+Thumbs.db

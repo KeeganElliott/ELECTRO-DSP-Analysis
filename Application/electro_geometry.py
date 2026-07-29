@@ -22,6 +22,7 @@ DIAMETER_CORRECTION_710_REFERENCE_MM = 50.8  # 20-710-000: 2.0 in
 CONDUCTOR_1_5_IN_MM = 38.1
 CONDUCTOR_3_5_IN_MM = 88.9
 CONDUCTOR_MATCH_TOLERANCE_MM = 7.0
+INCH_TO_MM = 25.4
 
 
 class ElectroAPI:
@@ -102,8 +103,8 @@ def prompt_segment_id(label):
         value = input(
             f"Enter the segment ID for {label} (or 'na' to skip): "
         ).strip()
-        if value.lower() == "na":
-            print(f"Skipping {label}; dependent measurements will be set to 0.")
+        if value.lower() in {"na", "n/a", "not available", "unavailable"}:
+            print(f"Skipping {label}; dependent output cells will be left blank.")
             return None
         try:
             seg_id = int(value)
@@ -122,21 +123,59 @@ def read_optional_reference(api, segment_id, reference_name):
     return api.get_reference_geometry_from_segment(segment_id, reference_name)
 
 
-def skipped_relationship(side, alignment_tolerance=0.0):
-    """Provide zero measurements when a relationship cannot be computed."""
+def prompt_convert_inches_to_mm():
+    """Ask whether ELECTRO returned the selected segment coordinates in inches."""
+    while True:
+        value = input(
+            "\nConvert the extracted segment geometry from inches to "
+            "millimetres? [y/N]: "
+        ).strip().lower()
+        if value in {"", "n", "no"}:
+            return False
+        if value in {"y", "yes"}:
+            return True
+        print("Please enter 'y' for yes or 'n' for no.")
+
+
+def convert_reference_geometry_inches_to_mm(geometry):
+    """Return one extracted reference with every coordinate scaled to mm."""
+    if geometry is None:
+        return None
+
+    converted = dict(geometry)
+    converted["points"] = [
+        (x * INCH_TO_MM, y * INCH_TO_MM)
+        for x, y in geometry["points"]
+    ]
+    for key in (
+        "x",
+        "y",
+        "x_span",
+        "y_span",
+        "x_min",
+        "x_max",
+        "y_min",
+        "y_max",
+    ):
+        converted[key] = geometry[key] * INCH_TO_MM
+    return converted
+
+
+def skipped_relationship(side, alignment_tolerance=None):
+    """Provide blank measurements when a relationship cannot be computed."""
     return {
         "side": side,
-        "shield_x": 0.0,
-        "shield_y": 0.0,
-        "shell_x": 0.0,
-        "shell_y": 0.0,
-        "global_delta_x": 0.0,
-        "global_delta_y": 0.0,
-        "outward_delta_x": 0.0,
-        "outward_delta_y": 0.0,
-        "distance": 0.0,
-        "alignment_tolerance": float(alignment_tolerance),
-        "relation_code": 0,
+        "shield_x": None,
+        "shield_y": None,
+        "shell_x": None,
+        "shell_y": None,
+        "global_delta_x": None,
+        "global_delta_y": None,
+        "outward_delta_x": None,
+        "outward_delta_y": None,
+        "distance": None,
+        "alignment_tolerance": None,
+        "relation_code": None,
         "relation_label": "Not computed (required segment entered as na)",
     }
 
@@ -290,20 +329,21 @@ def print_reference(data):
 
 
 def print_relationship(label, relationship):
+    def shown(value):
+        return "" if value is None else f"{value:.6f}"
+
     print(f"\n{label}")
     print("-" * len(label))
-    print(f"Shield point: ({relationship['shield_x']:.6f}, {relationship['shield_y']:.6f})")
-    print(f"Shell point:  ({relationship['shell_x']:.6f}, {relationship['shell_y']:.6f})")
-    print(f"global_delta_x: {relationship['global_delta_x']:.6f}")
-    print(f"global_delta_y: {relationship['global_delta_y']:.6f}")
-    print(f"outward_delta_x: {relationship['outward_delta_x']:.6f}")
-    print(f"outward_delta_y: {relationship['outward_delta_y']:.6f}")
-    print(f"distance: {relationship['distance']:.6f}")
-    print(
-        f"alignment_tolerance: "
-        f"{relationship['alignment_tolerance']:.6f}"
-    )
-    print(f"relation_code: {relationship['relation_code']}")
+    print(f"Shield point: ({shown(relationship['shield_x'])}, {shown(relationship['shield_y'])})")
+    print(f"Shell point:  ({shown(relationship['shell_x'])}, {shown(relationship['shell_y'])})")
+    print(f"global_delta_x: {shown(relationship['global_delta_x'])}")
+    print(f"global_delta_y: {shown(relationship['global_delta_y'])}")
+    print(f"outward_delta_x: {shown(relationship['outward_delta_x'])}")
+    print(f"outward_delta_y: {shown(relationship['outward_delta_y'])}")
+    print(f"distance: {shown(relationship['distance'])}")
+    print(f"alignment_tolerance: {shown(relationship['alignment_tolerance'])}")
+    relation_code = relationship["relation_code"]
+    print(f"relation_code: {'' if relation_code is None else relation_code}")
     print(f"relation_label: {relationship['relation_label']}")
 
 
@@ -489,33 +529,54 @@ def main(
         "lower_shell",
     )
 
+    convert_from_inches = prompt_convert_inches_to_mm()
+    if convert_from_inches:
+        origin = convert_reference_geometry_inches_to_mm(origin)
+        conductor = convert_reference_geometry_inches_to_mm(conductor)
+        shield = convert_reference_geometry_inches_to_mm(shield)
+        largest_shell = convert_reference_geometry_inches_to_mm(largest_shell)
+        upper_shell = convert_reference_geometry_inches_to_mm(upper_shell)
+        lower_shell = convert_reference_geometry_inches_to_mm(lower_shell)
+        print(
+            "Converted all available extracted segment coordinates from "
+            "inches to millimetres."
+        )
+    else:
+        print(
+            "No unit conversion applied; extracted segment coordinates are "
+            "being treated as millimetres."
+        )
+
     conductor_diameter = (
         2.0 * abs(conductor["x"] - origin["x"])
         if conductor is not None and origin is not None
-        else 0.0
+        else None
     )
     conductor_length = (
         origin["y_span"]
         if conductor is not None and origin is not None
-        else 0.0
+        else None
     )
     shield_diameter_collected = (
         2.0 * abs(shield["x"] - origin["x"])
         if shield is not None and origin is not None
-        else 0.0
+        else None
     )
-    shield_length = shield["y_span"] if shield is not None else 0.0
+    shield_length = shield["y_span"] if shield is not None else None
 
-    shell_outer_x = largest_shell["x_max"] if largest_shell is not None else 0.0
+    shell_outer_x = largest_shell["x_max"] if largest_shell is not None else None
     shell_diameter_collected = (
         2.0 * abs(shell_outer_x - origin["x"])
         if largest_shell is not None and origin is not None
-        else 0.0
+        else None
     )
 
     diameter_correction_features = {}
     correction_inputs_available = (
-        conductor_diameter > 0.0
+        conductor_diameter is not None
+        and shield_diameter_collected is not None
+        and shell_diameter_collected is not None
+        and conductor_diameter > 0.0
         and shield_diameter_collected > 0.0
         and shell_diameter_collected > 0.0
     )
@@ -544,19 +605,23 @@ def main(
         ):
             print(
                 "Diameter correction skipped because one or more required "
-                "segments were entered as 'na'; affected diameters remain 0."
+                "segments were entered as 'na'; affected diameter cells remain blank."
             )
 
     alignment_tolerance = (
         calculate_alignment_tolerance(
             shield_length=shield_length,
-            shell_diameter=shell_diameter,
+            shell_diameter=shell_diameter if shell_diameter is not None else 0.0,
         )
-        if shield is not None and largest_shell is not None and origin is not None
-        else 0.0
+        if shield_length is not None
+        else None
     )
 
-    if shield is not None and upper_shell is not None:
+    if (
+        shield is not None
+        and upper_shell is not None
+        and alignment_tolerance is not None
+    ):
         upper_relationship = compute_physical_relationship(
             point_at_y_extreme(shield, "max"),
             point_at_y_extreme(upper_shell, "max"),
@@ -566,7 +631,11 @@ def main(
     else:
         upper_relationship = skipped_relationship("upper", alignment_tolerance)
 
-    if shield is not None and lower_shell is not None:
+    if (
+        shield is not None
+        and lower_shell is not None
+        and alignment_tolerance is not None
+    ):
         lower_relationship = compute_physical_relationship(
             point_at_y_extreme(shield, "min"),
             point_at_y_extreme(lower_shell, "min"),
@@ -582,22 +651,23 @@ def main(
         # Persist the manually selected ELECTRO segment IDs so the centralized
         # application can store them with the active design profile and display
         # them later under "Review active design".
-        "origin_segment_id": origin_id or 0,
-        "conductor_segment_id": conductor_id or 0,
-        "shield_segment_id": shield_id or 0,
-        "largest_diameter_shell_segment_id": largest_shell_id or 0,
-        "top_shed_segment_id": upper_shell_id or 0,
-        "bottom_shed_segment_id": lower_shell_id or 0,
+        "origin_segment_id": origin_id,
+        "conductor_segment_id": conductor_id,
+        "shield_segment_id": shield_id,
+        "largest_diameter_shell_segment_id": largest_shell_id,
+        "top_shed_segment_id": upper_shell_id,
+        "bottom_shed_segment_id": lower_shell_id,
+        "segment_coordinates_converted_in_to_mm": int(convert_from_inches),
 
         "conductor_diameter_mm": conductor_diameter,
         "conductor_length_mm": conductor_length,
         "shield_diameter_mm": shield_diameter,
         "shield_length_mm": shield_length,
         "shell_mean_diameter_mm": shell_diameter,
-        "shield_y_max_mm": shield["y_max"] if shield is not None else 0.0,
-        "shield_y_min_mm": shield["y_min"] if shield is not None else 0.0,
-        "top_shed_y_max_mm": upper_shell["y_max"] if upper_shell is not None else 0.0,
-        "bottom_shed_y_min_mm": lower_shell["y_min"] if lower_shell is not None else 0.0,
+        "shield_y_max_mm": shield["y_max"] if shield is not None else None,
+        "shield_y_min_mm": shield["y_min"] if shield is not None else None,
+        "top_shed_y_max_mm": upper_shell["y_max"] if upper_shell is not None else None,
+        "bottom_shed_y_min_mm": lower_shell["y_min"] if lower_shell is not None else None,
         "shell_outer_x_max_mm": shell_outer_x,
         "shield_shed_alignment_tolerance_mm": alignment_tolerance,
 
@@ -658,7 +728,10 @@ def main(
         ])
         for key, data in references.items():
             if data is None:
-                writer.writerow([key, 0, "skipped", 0, 0, 0, 0, 0, 0, 0, 0])
+                writer.writerow([
+                    key, None, "skipped", None, None, None, None, None, None,
+                    None, None,
+                ])
                 continue
             writer.writerow([
                 key, data["segment_id"], data["type"], data["x"], data["y"],
