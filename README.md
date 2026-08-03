@@ -292,11 +292,9 @@ Current focus
 
 Future work
 
-- Physics-informed machine learning
-- Automated design optimization
 - Larger training datasets
 - Improved recommendation engine
 - Deep-learning experimentation
-- Create a user-manual
+- Architecture finalization
 
 ---
