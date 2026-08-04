@@ -27,6 +27,17 @@ STATE_FILE = DATA_DIR / "application_state.json"
 AUTOMATION_SCRIPT = "automation_application.py"
 ML_SCRIPT = "electro_assistive_predictive_model.py"
 
+FOLD_TYPE_OPTIONS = {
+    "Balanced parent-family holdout (recommended)": "balanced",
+    "Validate 700 family; train on non-700": "holdout-700",
+    "Validate non-700 families; train on 700": "holdout-non-700",
+}
+
+FEATURE_IMPORTANCE_OPTIONS = {
+    "Machine learning": "machine-learning",
+    "Customized feature importance": "customized-feature-importance",
+}
+
 AUTOMATION_ACTIONS = [
     ("1", "New design"),
     ("2", "Select design"),
@@ -198,10 +209,14 @@ class WorkflowGUI(tk.Tk):
         self.ml_output_var = tk.StringVar(value=str(APP_DIR / "electro_results"))
         self.ml_config_var = tk.StringVar()
         self.ml_field_var = tk.StringVar(value="e-only")
+        self.ml_fold_type_var = tk.StringVar(
+            value="Balanced parent-family holdout (recommended)"
+        )
+        self.ml_feature_importance_var = tk.StringVar(value="Machine learning")
         self.ml_perspective_var = tk.StringVar(value="3")
         self.ml_row_var = tk.StringVar(value="0")
         self.ml_candidates_var = tk.StringVar(value="5000")
-        self.ml_results_var = tk.StringVar(value="10")
+        self.ml_results_var = tk.StringVar(value="3")
 
         row = 0
         row = self._path_row(
@@ -268,6 +283,62 @@ class WorkflowGUI(tk.Tk):
         ttk.Entry(options, textvariable=self.ml_results_var, width=7).grid(
             row=0, column=9, sticky="w", padx=(6, 0)
         )
+        ttk.Label(options, text="Training fold type").grid(
+            row=1, column=0, sticky="w", pady=(10, 0)
+        )
+        ttk.Combobox(
+            options,
+            textvariable=self.ml_fold_type_var,
+            values=tuple(FOLD_TYPE_OPTIONS),
+            state="readonly",
+            width=44,
+        ).grid(
+            row=1,
+            column=1,
+            columnspan=5,
+            sticky="w",
+            padx=(6, 18),
+            pady=(10, 0),
+        )
+        ttk.Label(
+            options,
+            text="Used during model training only.",
+        ).grid(
+            row=1,
+            column=6,
+            columnspan=4,
+            sticky="w",
+            pady=(10, 0),
+        )
+        ttk.Label(options, text="Feature importance").grid(
+            row=2, column=0, sticky="w", pady=(10, 0)
+        )
+        ttk.Combobox(
+            options,
+            textvariable=self.ml_feature_importance_var,
+            values=tuple(FEATURE_IMPORTANCE_OPTIONS),
+            state="readonly",
+            width=32,
+        ).grid(
+            row=2,
+            column=1,
+            columnspan=3,
+            sticky="w",
+            padx=(6, 18),
+            pady=(10, 0),
+        )
+        ttk.Label(
+            options,
+            text=(
+                "Customized mode uses the feature weights in the selected JSON config."
+            ),
+        ).grid(
+            row=2,
+            column=4,
+            columnspan=6,
+            sticky="w",
+            pady=(10, 0),
+        )
 
         buttons = ttk.LabelFrame(
             parent,
@@ -281,8 +352,8 @@ class WorkflowGUI(tk.Tk):
         actions = [
             ("Train models", self.run_ml_train),
             ("Predict pass/fail", self.run_ml_predict),
-            ("Recommend redesign", self.run_ml_recommend),
-            ("Interactive assistance", self.run_ml_assist),
+            ("Physics-guided redesign", self.run_ml_recommend),
+            ("Interactive design screening", self.run_ml_assist),
             ("Create template", self.run_ml_template),
         ]
         for column, (label, callback) in enumerate(actions):
@@ -297,7 +368,10 @@ class WorkflowGUI(tk.Tk):
             parent,
             text=(
                 "Perspective: 1 = internal priority, 2 = surface priority, "
-                "3 = loose/equal weighting. Training creates a timestamped run folder."
+                "3 = loose/equal weighting. Balanced parent-family holdout is the "
+                "primary fold type for real engineering assistance because it evaluates "
+                "generalization without mixing related designs across training and validation. "
+                "Training creates a timestamped run folder."
             ),
             wraplength=1050,
         ).grid(row=row + 2, column=0, columnspan=3, sticky="w", pady=(8, 0))
@@ -716,10 +790,26 @@ class WorkflowGUI(tk.Tk):
         try:
             data = self._require_entry_path(self.ml_data_var, "an input vector")
             output = self._output_directory()
+            fold_type_label = self.ml_fold_type_var.get()
+            try:
+                fold_type = FOLD_TYPE_OPTIONS[fold_type_label]
+            except KeyError as exc:
+                raise ValueError("Select a valid training fold type.") from exc
+            feature_importance_label = self.ml_feature_importance_var.get()
+            try:
+                feature_importance_mode = FEATURE_IMPORTANCE_OPTIONS[
+                    feature_importance_label
+                ]
+            except KeyError as exc:
+                raise ValueError(
+                    "Select a valid feature-importance mode."
+                ) from exc
             args = [
                 "train",
                 "--data", data,
                 "--field-data", self.ml_field_var.get(),
+                "--fold-type", fold_type,
+                "--feature-importance-mode", feature_importance_mode,
                 "--output-dir", str(output),
             ]
             config = self.ml_config_var.get().strip().strip('"')

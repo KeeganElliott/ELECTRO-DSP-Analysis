@@ -49,7 +49,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from scipy.special import expit
-from sklearn.base import BaseEstimator, ClassifierMixin, clone
+from sklearn.base import BaseEstimator, ClassifierMixin, TransformerMixin, clone
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier
@@ -88,11 +88,44 @@ PERSPECTIVE_WEIGHTS: dict[str, tuple[str, float, float]] = {
 }
 
 RECOMMENDATION_CAVEAT = (
-    "Model-based local redesign suggestion only. Predicted stress changes come "
-    "from regression surrogates and may improve local simulated stress, but they "
-    "are not physical ground truths, causal proof, engineering approval, or a "
-    "substitute for a new ELECTRO simulation."
+    "Model-based local redesign suggestion only. Learned predictions are combined "
+    "with weighted engineering tendencies that are not universal physical laws. "
+    "Nonlinear interactions can reverse an expected direction, so every candidate "
+    "must be validated in a new ELECTRO simulation before engineering use."
 )
+
+# These priors express ranked engineering tendencies, not hard constraints.
+# Rank 1 receives the most influence and rank 3 the least.  They guide candidate
+# ordering while the learned classifier and validated surrogates remain primary.
+DEFAULT_PHYSICS_RULE_WEIGHTS: dict[str, float] = {
+    "rank_1": 1.00,
+    "rank_2": 0.60,
+    "rank_3": 0.25,
+}
+
+# Optional expert-informed classifier feature profile.  The values form an
+# auditable weighted E-stress summary; they do not replace the original
+# predictors or freeze the fitted model's learned coefficients/splits.
+DEFAULT_CUSTOM_FEATURE_IMPORTANCE_WEIGHTS: dict[str, float] = {
+    "global_e_mean": 0.27,
+    "global_e_auc": 0.12,
+    "global_e_max": 0.10,
+    "global_e_p95": 0.10,
+    "top_stress_e_mean": 0.08,
+    "top_stress_e_max": 0.07,
+    "bottom_stress_e_p95": 0.05,
+    "bottom_stress_e_max": 0.04,
+    "conductor_e_max": 0.05,
+    "shield_e_max": 0.05,
+    "e_curve1_max": 0.02,
+    "e_curve2_max": 0.02,
+    "top_stress_e_wavelet_high_freq_energy_ratio": 0.01,
+    "bottom_stress_e_wavelet_high_freq_energy_ratio": 0.01,
+    "conductor_e_fft_max_abs_de_dd": 0.005,
+    "shield_e_fft_max_abs_de_dd": 0.005,
+}
+
+CUSTOM_FEATURE_SCORE_COLUMN = "custom_weighted_e_stress_score"
 
 # Human-readable interpretation of a signed candidate-minus-base change.
 # Horizontal directions assume the vector's established positive-x-is-right
@@ -103,10 +136,11 @@ CHANGE_DIRECTION_TEXT: dict[str, tuple[str, str]] = {
         "increase conductor diameter", "decrease conductor diameter"
     ),
     "shield_diameter_mm": (
-        "increase shield diameter", "decrease shield diameter"
+        "move shield right (increase shield diameter)",
+        "move shield left (decrease shield diameter)",
     ),
     "shield_length_mm": (
-        "lengthen shield", "shorten shield"
+        "increase shield vertical height", "decrease shield vertical height"
     ),
     "shell_mean_diameter_mm": (
         "increase shell mean diameter", "decrease shell mean diameter"
@@ -139,6 +173,30 @@ CHANGE_DIRECTION_TEXT: dict[str, tuple[str, str]] = {
         "move bottom shed farther outward from the shield bulb",
         "move bottom shed inward toward the shield bulb",
     ),
+}
+
+# Recommendation search is intentionally limited to the three redesign families
+# that can be acted on directly.  Lower numeric ranks are presented first.  A
+# one-feature-at-a-time search makes the recommended physical action auditable
+# and avoids attributing a combined geometry package to the wrong control.
+REDESIGN_FEATURE_GROUPS: dict[str, tuple[str, ...]] = {
+    "shield": ("shield_diameter_mm", "shield_length_mm"),
+    "conductor": ("conductor_diameter_mm",),
+    "creepage": ("top_creepage_distance_mm", "bottom_creepage_distance_mm"),
+}
+REDESIGN_PRIORITY = {"shield": 1, "conductor": 2, "creepage": 3}
+REDESIGN_COST_MULTIPLIER = {
+    # Shield changes receive a deliberately large economic preference because
+    # they are substantially cheaper to implement than conductor or shell/shed
+    # changes.  Priority is also enforced lexicographically during final sort.
+    "shield": 0.25,
+    "conductor": 1.00,
+    "creepage": 1.50,
+}
+REDESIGN_DISPLAY_LABEL = {
+    "shield": "Shield adjustment (highest priority)",
+    "conductor": "Conductor diameter adjustment",
+    "creepage": "Creepage distance adjustment",
 }
 
 
@@ -192,6 +250,26 @@ def select_field_data_mode(requested: str | None = None) -> str:
         print("Enter 1 for E + Q data or 2 for E-only data.")
 
 
+def normalize_feature_importance_mode(value: str | None) -> str:
+    """Normalize the GUI/config spellings for classifier feature weighting."""
+    normalized = canonical(value or "machine_learning")
+    aliases = {
+        "machine_learning": "machine_learning",
+        "machine_learning_only": "machine_learning",
+        "ml": "machine_learning",
+        "customized_feature_importance": "customized_feature_importance",
+        "custom_feature_importance": "customized_feature_importance",
+        "customized": "customized_feature_importance",
+        "custom": "customized_feature_importance",
+    }
+    if normalized not in aliases:
+        raise ValueError(
+            "Feature-importance mode must be 'machine-learning' or "
+            "'customized-feature-importance'."
+        )
+    return aliases[normalized]
+
+
 def join_text(values: Iterable[Any], separator: str = ", ") -> str:
     """Join mixed CSV-derived values without assuming every item is a string."""
     return separator.join("" if pd.isna(value) else str(value) for value in values)
@@ -201,7 +279,8 @@ LABEL_ALIASES = {
     "pass_fail", "pass_fail_code", "passfail", "label", "target", "passed", "is_pass"
 }
 GROUP_ALIASES = {
-    "bushing_id", "design_id", "model_id", "geometry_id", "part_number", "bushing_design_id"
+    "parent_design_id", "bushing_id", "design_id", "model_id", "geometry_id",
+    "part_number", "bushing_design_id"
 }
 LABEL_SOURCE_ALIASES = {"label_source", "label_provenance", "label_origin", "label_confidence_source"}
 TRUE_LABEL_SOURCES = {
@@ -224,18 +303,11 @@ EXCLUDED_LABEL_SOURCES = {"suspect_simulation", "unlabeled"}
 # Geometry/design variables that recommendation search may change.  Bounds are
 # deliberately local percentages until engineering absolute limits are supplied.
 DEFAULT_MUTABLE_RULES: dict[str, dict[str, Any]] = {
-    "conductor_diameter_mm": {"relative_low": 0.85, "relative_high": 1.15, "monotonic": 1},
     "shield_diameter_mm": {"relative_low": 0.85, "relative_high": 1.15, "monotonic": 0},
     "shield_length_mm": {"relative_low": 0.80, "relative_high": 1.20, "monotonic": 0},
-    "top_bulb_distance_to_nearest_shed_mm": {"relative_low": 0.75, "relative_high": 1.25, "monotonic": 0},
-    "bottom_bulb_distance_to_nearest_shed_mm": {"relative_low": 0.75, "relative_high": 1.25, "monotonic": 0},
-    "shell_mean_diameter_mm": {"relative_low": 0.90, "relative_high": 1.10, "monotonic": 0},
-    "top_creepage_distance_mm": {"relative_low": 0.90, "relative_high": 1.15, "monotonic": 1},
-    "bottom_creepage_distance_mm": {"relative_low": 0.90, "relative_high": 1.15, "monotonic": 1},
-    "top_shed_outward_delta_x_mm": {"span_fraction": 0.15, "monotonic": 0, "positive": False},
-    "top_shed_outward_delta_y_mm": {"span_fraction": 0.15, "monotonic": 0, "positive": False},
-    "bottom_shed_outward_delta_x_mm": {"span_fraction": 0.15, "monotonic": 0, "positive": False},
-    "bottom_shed_outward_delta_y_mm": {"span_fraction": 0.15, "monotonic": 0, "positive": False},
+    "conductor_diameter_mm": {"relative_low": 0.85, "relative_high": 1.15, "monotonic": 0},
+    "top_creepage_distance_mm": {"relative_low": 0.90, "relative_high": 1.15, "monotonic": 0},
+    "bottom_creepage_distance_mm": {"relative_low": 0.90, "relative_high": 1.15, "monotonic": 0},
 }
 
 # Aliases allow the script to accept both the original human-readable vector and
@@ -300,14 +372,15 @@ TEMPLATE_COLUMNS = [
 @dataclass
 class ElectroConfig:
     label_column: str = "pass_fail"
-    group_column: str = "bushing_id"
+    group_column: str = "parent_design_id"
+    fold_type: str = "balanced"
     positive_label: Any = 1
     exclude_columns: list[str] = field(default_factory=lambda: [
-        "simulation_id", "source_file", "notes", "pass_fail_label",
+        "design_id", "simulation_id", "source_file", "notes", "pass_fail_label",
         "label_source", "label_provenance", "label_confidence", "label_weight"
     ])
     immutable_columns: list[str] = field(default_factory=lambda: [
-        "bushing_id", "simulation_id", "simulation_mode", "impulse_polarity",
+        "parent_design_id", "bushing_id", "simulation_id", "simulation_mode", "impulse_polarity",
         "simulation_voltage_kv", "bil_voltage_kv", "conductor_material",
         "shield_material", "shell_material", "pass_fail"
     ])
@@ -327,18 +400,32 @@ class ElectroConfig:
     # should not have the same fitting influence as physical test outcomes.
     assumed_label_weight: float = 0.5
     monotonic_constraints: dict[str, int] = field(default_factory=lambda: {
-        "top_creepage_distance_mm": 1,
-        "bottom_creepage_distance_mm": 1,
         "conductor_diameter_mm": 0,
-        # Add only defensible directions.  1 raises pass probability; -1 lowers it.
+        # Soft/nonlinear redesign tendencies belong in the physics-prior layer,
+        # not in this hard monotonic constraint map.
     })
     required_clearance_mm: float = 1.0
     shell_wall_min_mm: float = 1.0
     recommendation_target_probability: float = 0.80
-    recommendation_probability_weight: float = 0.65
-    recommendation_stress_weight: float = 0.35
+    # Global mean E-field is the primary recommendation objective.  Classifier
+    # probability remains a secondary risk-screening signal because the current
+    # data does not establish a confirmed -350 kV passing region.
+    recommendation_global_e_mean_weight: float = 0.70
+    recommendation_probability_weight: float = 0.05
+    recommendation_stress_weight: float = 0.15
+    recommendation_physics_prior_weight: float = 0.10
+    physics_rule_weights: dict[str, float] = field(
+        default_factory=lambda: copy.deepcopy(DEFAULT_PHYSICS_RULE_WEIGHTS)
+    )
+    feature_importance_mode: str = "machine_learning"
+    custom_feature_importance_weights: dict[str, float] = field(
+        default_factory=lambda: copy.deepcopy(
+            DEFAULT_CUSTOM_FEATURE_IMPORTANCE_WEIGHTS
+        )
+    )
+    custom_feature_importance_clip: float = 4.0
     max_relative_change_per_feature: float = 0.25
-    max_features_changed: int = 3
+    max_features_changed: int = 1
     cv_folds: int = 5
     random_state: int = RANDOM_STATE
     future_optimizer: str = "reserved: Bayesian optimization or genetic algorithm after surrogate validation"
@@ -360,6 +447,25 @@ def load_config(path: str | None) -> ElectroConfig:
     cfg.immutable_columns = [canonical(x) for x in cfg.immutable_columns]
     cfg.mutable_rules = {canonical(k): v for k, v in cfg.mutable_rules.items()}
     cfg.monotonic_constraints = {canonical(k): int(v) for k, v in cfg.monotonic_constraints.items()}
+    cfg.physics_rule_weights = {
+        canonical(k): float(v) for k, v in cfg.physics_rule_weights.items()
+    }
+    cfg.feature_importance_mode = normalize_feature_importance_mode(
+        cfg.feature_importance_mode
+    )
+    cfg.custom_feature_importance_weights = {
+        canonical(k): float(v)
+        for k, v in cfg.custom_feature_importance_weights.items()
+    }
+    if any(value < 0 for value in cfg.custom_feature_importance_weights.values()):
+        raise ValueError("Custom feature-importance weights cannot be negative.")
+    if sum(cfg.custom_feature_importance_weights.values()) <= 0:
+        raise ValueError("At least one custom feature-importance weight must be positive.")
+    cfg.custom_feature_importance_clip = float(
+        cfg.custom_feature_importance_clip
+    )
+    if cfg.custom_feature_importance_clip <= 0:
+        raise ValueError("custom_feature_importance_clip must be positive.")
     return cfg
 
 
@@ -599,6 +705,105 @@ def make_preprocessor(numeric: list[str], categorical: list[str], scale_numeric:
     ], remainder="drop", verbose_feature_names_out=True)
 
 
+class CustomFeatureImportanceTransformer(TransformerMixin, BaseEstimator):
+    """Append a robust, expert-weighted E-stress score to a feature frame.
+
+    Location and scale are learned only from the current fitting fold, which
+    prevents validation-fold information from entering the engineered score.
+    The original columns remain unchanged and available to the ML estimator.
+    """
+
+    def __init__(
+        self,
+        feature_weights: dict[str, float],
+        clip: float = 4.0,
+        output_column: str = CUSTOM_FEATURE_SCORE_COLUMN,
+    ):
+        self.feature_weights = feature_weights
+        self.clip = clip
+        self.output_column = output_column
+
+    def fit(self, X, y=None):
+        frame = pd.DataFrame(X).copy()
+        active = {
+            feature: float(weight)
+            for feature, weight in self.feature_weights.items()
+            if feature in frame.columns and float(weight) > 0
+        }
+        if not active:
+            raise ValueError(
+                "Customized feature importance is enabled, but none of its "
+                "weighted features are present in the input vector."
+            )
+        total = sum(active.values())
+        self.active_weights_ = {
+            feature: weight / total for feature, weight in active.items()
+        }
+        numeric = frame[list(self.active_weights_)].apply(
+            pd.to_numeric, errors="coerce"
+        )
+        self.medians_ = numeric.median(axis=0)
+        q75 = numeric.quantile(0.75)
+        q25 = numeric.quantile(0.25)
+        scale = (q75 - q25).abs()
+        fallback = numeric.std(axis=0).abs()
+        resolved_scale = scale.where(scale > EPS, fallback)
+        self.scales_ = resolved_scale.where(resolved_scale > EPS, 1.0)
+        self.feature_names_in_ = np.asarray(frame.columns, dtype=object)
+        return self
+
+    def transform(self, X):
+        frame = pd.DataFrame(X).copy()
+        numeric = frame[list(self.active_weights_)].apply(
+            pd.to_numeric, errors="coerce"
+        )
+        standardized = (
+            (numeric - self.medians_) / self.scales_
+        ).clip(-float(self.clip), float(self.clip)).fillna(0.0)
+        weight_series = pd.Series(self.active_weights_, dtype=float)
+        frame[self.output_column] = standardized.mul(
+            weight_series, axis="columns"
+        ).sum(axis=1)
+        return frame
+
+    def get_feature_names_out(self, input_features=None):
+        names = (
+            np.asarray(input_features, dtype=object)
+            if input_features is not None
+            else self.feature_names_in_
+        )
+        return np.append(names, self.output_column)
+
+
+def make_model_preprocessor(
+    numeric: list[str],
+    categorical: list[str],
+    scale_numeric: bool,
+    feature_importance_mode: str,
+    custom_feature_weights: dict[str, float],
+    custom_feature_clip: float,
+):
+    """Build ordinary preprocessing or prepend the custom weighted score."""
+    if feature_importance_mode == "machine_learning":
+        return make_preprocessor(numeric, categorical, scale_numeric)
+    weighted_numeric = list(numeric)
+    if CUSTOM_FEATURE_SCORE_COLUMN not in weighted_numeric:
+        weighted_numeric.append(CUSTOM_FEATURE_SCORE_COLUMN)
+    columns = make_preprocessor(
+        weighted_numeric, categorical, scale_numeric
+    )
+    return Pipeline([
+        (
+            "custom_importance",
+            CustomFeatureImportanceTransformer(
+                custom_feature_weights,
+                clip=custom_feature_clip,
+            ),
+        ),
+        ("columns", columns),
+    ])
+
+
 def transformed_monotonic_vector(preprocessor: ColumnTransformer, feature_constraints: dict[str, int]) -> list[int]:
     names = preprocessor.get_feature_names_out()
     result: list[int] = []
@@ -686,10 +891,87 @@ class CascadeForestClassifier(ClassifierMixin, BaseEstimator):
         return (self.predict_proba(X)[:, 1] >= 0.5).astype(int)
 
 
-def safe_splits(y: np.ndarray, groups: np.ndarray | None, requested: int, seed: int):
+def normalize_fold_type(value: str | None) -> str:
+    """Normalize CLI/config spellings for the supported engineering evaluations."""
+    normalized = canonical(value or "balanced").replace("_", "-")
+    aliases = {
+        "balanced": "balanced",
+        "stratifiedgroupkfold": "balanced",
+        "stratified-group-k-fold": "balanced",
+        "stratified-group-kfold": "balanced",
+        "holdout-700": "holdout-700",
+        "validate-700": "holdout-700",
+        "holdout-non-700": "holdout-non-700",
+        "validate-non-700": "holdout-non-700",
+    }
+    if normalized not in aliases:
+        raise ValueError(
+            f"Unsupported fold type {value!r}. Choose balanced, holdout-700, "
+            "or holdout-non-700."
+        )
+    return aliases[normalized]
+
+
+def is_700_parent_group(value: Any) -> bool:
+    """Return True when a parent-design identifier contains a distinct 700 token."""
+    return bool(re.search(r"(?:^|\D)700(?:\D|$)", str(value).strip(), flags=re.IGNORECASE))
+
+
+def safe_splits(
+    y: np.ndarray,
+    groups: np.ndarray | None,
+    requested: int,
+    seed: int,
+    fold_type: str = "balanced",
+):
+    """Build balanced grouped CV or one directional parent-family holdout.
+
+    The returned evaluation indices identify the rows on which metrics are
+    calculated. Balanced CV evaluates every row. Directional holdouts evaluate
+    only the selected held-out family while keeping all related designs together.
+    """
+    fold_type = normalize_fold_type(fold_type)
     min_class = int(np.bincount(y, minlength=2).min())
     if min_class < 2:
         raise ValueError("At least two labeled examples of each class are required.")
+
+    if fold_type != "balanced":
+        if groups is None:
+            raise ValueError(
+                f"{fold_type} requires a usable parent-design group column. "
+                "Set group_column to parent_design_id in the configuration."
+            )
+        group_values = np.asarray(groups, dtype=str)
+        family_700 = np.array([is_700_parent_group(value) for value in group_values])
+        if not family_700.any() or family_700.all():
+            raise ValueError(
+                f"{fold_type} requires both 700-family and non-700 parent_design_id values."
+            )
+        validation_mask = family_700 if fold_type == "holdout-700" else ~family_700
+        valid = np.flatnonzero(validation_mask)
+        train = np.flatnonzero(~validation_mask)
+        if len(np.unique(y[train])) < 2:
+            raise ValueError(
+                f"{fold_type} training rows contain only one pass/fail class; "
+                "the requested directional holdout cannot train a classifier."
+            )
+        if len(np.unique(y[valid])) < 2:
+            raise ValueError(
+                f"{fold_type} validation rows contain only one pass/fail class; "
+                "ROC-AUC and balanced validation cannot be calculated."
+            )
+        validation_name = (
+            "700 family" if fold_type == "holdout-700" else "non-700 families"
+        )
+        training_name = (
+            "non-700 families" if fold_type == "holdout-700" else "700 family"
+        )
+        return (
+            [(train, valid)],
+            f"ParentFamilyHoldout(validate {validation_name}; train {training_name})",
+            valid,
+        )
+
     if groups is not None and len(np.unique(groups)) >= 3:
         group_count = len(np.unique(groups))
         n = max(2, min(requested, min_class, group_count))
@@ -697,26 +979,48 @@ def safe_splits(y: np.ndarray, groups: np.ndarray | None, requested: int, seed: 
         splits = list(splitter.split(np.zeros(len(y)), y, groups))
         # Some tiny grouped data sets cannot put both labels in each fold.
         if all(len(np.unique(y[tr])) == 2 and len(np.unique(y[va])) == 2 for tr, va in splits):
-            return splits, f"StratifiedGroupKFold({n})"
+            return splits, f"StratifiedGroupKFold({n})", np.arange(len(y))
         n = max(2, min(requested, group_count))
         splitter2 = GroupKFold(n_splits=n)
         splits = list(splitter2.split(np.zeros(len(y)), y, groups))
         if all(len(np.unique(y[tr])) == 2 for tr, _ in splits):
-            return splits, f"GroupKFold({n})"
+            return splits, f"GroupKFold({n})", np.arange(len(y))
         warnings.warn("Groups could not produce valid class-balanced training folds; using stratified row CV.")
     n = max(2, min(requested, min_class))
     splitter = StratifiedKFold(n_splits=n, shuffle=True, random_state=seed)
-    return list(splitter.split(np.zeros(len(y)), y)), f"StratifiedKFold({n})"
+    return (
+        list(splitter.split(np.zeros(len(y)), y)),
+        f"StratifiedKFold({n})",
+        np.arange(len(y)),
+    )
 
 
-def candidate_models(numeric: list[str], categorical: list[str], constraints: dict[str, int], seed: int):
+def candidate_models(
+    numeric: list[str],
+    categorical: list[str],
+    constraints: dict[str, int],
+    seed: int,
+    feature_importance_mode: str = "machine_learning",
+    custom_feature_weights: dict[str, float] | None = None,
+    custom_feature_clip: float = 4.0,
+):
     # The two settings per family expose useful bias/variance choices without an
     # expensive search that would be unjustified at ~100 simulations.
     candidates: dict[str, Any] = {}
     for strength, l1 in [(0.10, 0.15), (1.0, 0.50), (10.0, 0.80)]:
         name = f"elastic_net_logistic_C{strength:g}_l1{l1:g}"
         candidates[name] = Pipeline([
-            ("preprocess", make_preprocessor(numeric, categorical, True)),
+            (
+                "preprocess",
+                make_model_preprocessor(
+                    numeric,
+                    categorical,
+                    True,
+                    feature_importance_mode,
+                    custom_feature_weights or {},
+                    custom_feature_clip,
+                ),
+            ),
             ("model", LogisticRegression(
                 penalty="elasticnet", solver="saga", C=strength, l1_ratio=l1,
                 class_weight="balanced", max_iter=10000, random_state=seed,
@@ -724,7 +1028,14 @@ def candidate_models(numeric: list[str], categorical: list[str], constraints: di
         ])
 
     for leaf, l2 in [(8, 1.0), (15, 3.0), (25, 5.0)]:
-        pre = make_preprocessor(numeric, categorical, False)
+        pre = make_model_preprocessor(
+            numeric,
+            categorical,
+            False,
+            feature_importance_mode,
+            custom_feature_weights or {},
+            custom_feature_clip,
+        )
         # Fit a disposable preprocessor so transformed feature names and the
         # corresponding constraint vector are known inside each outer fold.
         # A wrapper below replaces the model constraint after preprocessing.
@@ -738,7 +1049,17 @@ def candidate_models(numeric: list[str], categorical: list[str], constraints: di
 
     for depth, leaf in [(5, 5), (8, 4)]:
         candidates[f"constrained_deep_forest_depth{depth}_leaf{leaf}"] = Pipeline([
-            ("preprocess", make_preprocessor(numeric, categorical, False)),
+            (
+                "preprocess",
+                make_model_preprocessor(
+                    numeric,
+                    categorical,
+                    False,
+                    feature_importance_mode,
+                    custom_feature_weights or {},
+                    custom_feature_clip,
+                ),
+            ),
             ("model", CascadeForestClassifier(
                 n_layers=3, n_estimators=220, max_depth=depth,
                 min_samples_leaf=leaf, inner_folds=3, random_state=seed,
@@ -853,6 +1174,7 @@ def fit_with_sample_weight(estimator, X: pd.DataFrame, y: np.ndarray,
 
 def cross_validated_predictions(models: dict[str, Any], X: pd.DataFrame, y: np.ndarray,
                                 splits, sample_weight: np.ndarray | None = None,
+                                evaluation_indices: np.ndarray | None = None,
                                 verbose: bool = True):
     predictions: dict[str, np.ndarray] = {}
     errors: dict[str, str] = {}
@@ -866,9 +1188,14 @@ def cross_validated_predictions(models: dict[str, Any], X: pd.DataFrame, y: np.n
                 fold_weights = None if sample_weight is None else sample_weight[train]
                 fit_with_sample_weight(fitted, X.iloc[train], y[train], fold_weights)
                 oof[valid] = fitted.predict_proba(X.iloc[valid])[:, 1]
-            if np.isnan(oof).any():
+            evaluated = (
+                np.arange(len(y))
+                if evaluation_indices is None
+                else np.asarray(evaluation_indices, dtype=int)
+            )
+            if np.isnan(oof[evaluated]).any():
                 raise RuntimeError("OOF prediction coverage is incomplete")
-            predictions[name] = oof
+            predictions[name] = oof[evaluated]
         except Exception as exc:
             errors[name] = f"{type(exc).__name__}: {exc}"
             warnings.warn(f"{name} failed and will be skipped: {errors[name]}")
@@ -1059,16 +1386,32 @@ def fit_prediction_scenario(
     groups: np.ndarray | None,
     candidates: dict[str, Any],
     cfg: ElectroConfig,
+    fold_type: str,
 ) -> dict[str, Any]:
     """Evaluate and fit one provenance-defined pass/fail interpretation."""
-    splits, cv_name = safe_splits(y, groups, cfg.cv_folds, cfg.random_state)
+    splits, cv_name, evaluation_indices = safe_splits(
+        y, groups, cfg.cv_folds, cfg.random_state, fold_type
+    )
     weights = label_source_weights(sources, cfg)
     base_predictions, errors = cross_validated_predictions(
-        candidates, X, y, splits, sample_weight=weights
+        candidates,
+        X,
+        y,
+        splits,
+        sample_weight=weights,
+        evaluation_indices=evaluation_indices,
     )
-    confirmed_mask = sources.isin(CONFIRMED_LABEL_SOURCES).to_numpy()
+    evaluation_y = y[evaluation_indices]
+    evaluation_sources = sources.iloc[evaluation_indices].reset_index(drop=True)
+    evaluation_groups = (
+        groups[evaluation_indices] if groups is not None else None
+    )
+    confirmed_mask = evaluation_sources.isin(CONFIRMED_LABEL_SOURCES).to_numpy()
     candidate_metrics, _, _ = select_models(
-        y, base_predictions, groups, confirmed_mask=confirmed_mask
+        evaluation_y,
+        base_predictions,
+        evaluation_groups,
+        confirmed_mask=confirmed_mask,
     )
     best_by_family: dict[str, str] = {}
     for model_family in (
@@ -1082,7 +1425,10 @@ def fit_prediction_scenario(
     }
     predictions = add_hybrid_candidates(family_predictions)
     metrics, best_name, intervals = select_models(
-        y, predictions, groups, confirmed_mask=confirmed_mask
+        evaluation_y,
+        predictions,
+        evaluation_groups,
+        confirmed_mask=confirmed_mask,
     )
     fitted_components: dict[str, Any] = {}
     for name in set(best_by_family.values()):
@@ -1107,6 +1453,9 @@ def fit_prediction_scenario(
         "best_by_family": best_by_family,
         "fitted_components": fitted_components,
         "cv_method": cv_name,
+        "fold_type": fold_type,
+        "evaluation_indices": evaluation_indices,
+        "evaluation_row_count": int(len(evaluation_indices)),
         "row_count": int(len(y)),
         "class_counts": {"fail": int((1 - y).sum()), "pass": int(y.sum())},
         "label_source_counts": {
@@ -1293,7 +1642,9 @@ def generate_counterfactuals(row: pd.Series, bounds, n: int, max_changed: int, s
     names = list(bounds)
     candidates = []
     for _ in range(n):
-        new = row.copy()
+        # Object dtype safely accepts sampled floating-point geometry even when
+        # the source CSV happened to infer an all-integer row.
+        new = row.copy().astype(object)
         k = int(rng.integers(1, min(max_changed, len(names)) + 1))
         chosen = rng.choice(names, size=k, replace=False)
         for name in chosen:
@@ -1302,6 +1653,30 @@ def generate_counterfactuals(row: pd.Series, bounds, n: int, max_changed: int, s
             new[name] = rng.triangular(low, current, high)
         candidates.append(new)
     return pd.DataFrame(candidates)
+
+
+def redesign_group_for_feature(feature: str) -> str | None:
+    """Return the supported physical redesign family for one mutable feature."""
+    name = canonical(feature)
+    for group, features in REDESIGN_FEATURE_GROUPS.items():
+        if name in features:
+            return group
+    return None
+
+
+def redesign_group_for_changes(changes: Sequence[str]) -> str:
+    """Classify a candidate; mixed/unsupported packages sort behind known groups."""
+    groups = [redesign_group_for_feature(name) for name in changes]
+    groups = [group for group in groups if group is not None]
+    if len(groups) == 1 and len(changes) == 1:
+        return groups[0]
+    return "other"
+
+
+def find_response_column(columns: Iterable[str], target: str) -> str | None:
+    """Find a response by canonical name without assuming source capitalization."""
+    wanted = canonical(target)
+    return next((column for column in columns if canonical(column) == wanted), None)
 
 
 def recompute_derived_geometry(frame: pd.DataFrame) -> pd.DataFrame:
@@ -1489,6 +1864,197 @@ def summarize_local_effects(row: pd.Series) -> str:
     ])
 
 
+def _normalized_feature_step(
+    candidate: pd.Series,
+    feature: str,
+    bounds: dict[str, tuple[float, float, float, float]],
+    *,
+    absolute_magnitude: bool = False,
+) -> float | None:
+    """Return a clipped local change measured in observed-standard-deviation units."""
+    if feature not in bounds or feature not in candidate:
+        return None
+    _, _, current, scale = bounds[feature]
+    value = pd.to_numeric(pd.Series([candidate.get(feature)]), errors="coerce").iloc[0]
+    if pd.isna(value):
+        return None
+    if absolute_magnitude:
+        delta = abs(float(value)) - abs(float(current))
+    else:
+        delta = float(value) - float(current)
+    if abs(delta) <= 1e-8:
+        return None
+    return float(np.clip(delta / max(float(scale), EPS), -1.0, 1.0))
+
+
+def physics_prior_evidence(
+    candidate: pd.Series,
+    bounds: dict[str, tuple[float, float, float, float]],
+    cfg: ElectroConfig,
+) -> dict[str, Any]:
+    """Score soft, ranked physics tendencies for one local redesign candidate.
+
+    Positive family effects mean the prior expects stress to decrease.  The
+    values are directional evidence only; they are not predicted percentages.
+    Each physical rule is averaged across its available top/bottom proxies so a
+    design with more populated columns does not receive extra influence.
+    """
+    # getattr keeps recommendation compatible with bundles trained before this
+    # soft-prior layer was added.
+    weights = getattr(
+        cfg, "physics_rule_weights", DEFAULT_PHYSICS_RULE_WEIGHTS
+    )
+    internal_parts: list[tuple[float, float]] = []
+    surface_parts: list[tuple[float, float]] = []
+    evidence: list[str] = []
+    applied_ranks: list[int] = []
+
+    def add_rule(
+        rank: int,
+        internal_effect: float,
+        surface_effect: float,
+        explanation: str,
+    ) -> None:
+        weight = float(weights.get(f"rank_{rank}", 0.0))
+        if weight <= 0 or (
+            abs(internal_effect) <= 1e-8 and abs(surface_effect) <= 1e-8
+        ):
+            return
+        internal_parts.append((weight, float(internal_effect)))
+        surface_parts.append((weight, float(surface_effect)))
+        evidence.append(f"Rank {rank}: {explanation}")
+        applied_ranks.append(rank)
+
+    shield_step = _normalized_feature_step(
+        candidate, "shield_diameter_mm", bounds
+    )
+    if shield_step is not None:
+        direction = "larger/right" if shield_step > 0 else "smaller/left"
+        add_rule(
+            1,
+            shield_step,
+            -shield_step,
+            f"{direction} shield diameter is expected to reduce "
+            f"{'internal' if shield_step > 0 else 'surface'} stress while "
+            f"increasing {'surface' if shield_step > 0 else 'internal'} stress",
+        )
+
+    conductor_step = _normalized_feature_step(
+        candidate, "conductor_diameter_mm", bounds
+    )
+    if conductor_step is not None:
+        direction = "larger" if conductor_step > 0 else "smaller"
+        add_rule(
+            1,
+            conductor_step,
+            -conductor_step,
+            f"{direction} conductor diameter is expected to reduce "
+            f"{'internal' if conductor_step > 0 else 'surface'} stress while "
+            f"increasing {'surface' if conductor_step > 0 else 'internal'} stress",
+        )
+
+    # A larger bulb-to-nearest-shed distance, or a larger absolute outward
+    # offset, moves the geometry away from an in-line condition. Prefer the
+    # explicit distance fields; use signed outward offsets only as fallbacks.
+    alignment_steps: list[float] = []
+    for side in ("top", "bottom"):
+        distance_name = f"{side}_bulb_distance_to_nearest_shed_mm"
+        step = _normalized_feature_step(candidate, distance_name, bounds)
+        if step is None:
+            step = _normalized_feature_step(
+                candidate,
+                f"{side}_shed_outward_delta_y_mm",
+                bounds,
+                absolute_magnitude=True,
+            )
+        if step is not None:
+            alignment_steps.append(step)
+    if alignment_steps:
+        alignment_effect = float(np.mean(alignment_steps))
+        condition = (
+            "farther from in-line bulb/shed alignment"
+            if alignment_effect > 0
+            else "closer to in-line bulb/shed alignment"
+        )
+        add_rule(
+            2,
+            0.35 * alignment_effect,
+            alignment_effect,
+            f"geometry moves {condition}; in-line alignment is treated as "
+            "more stress-prone",
+        )
+
+    # Creepage is a continuous proxy for shed count in the current vector.  This
+    # deliberately remains low weight because the observed response is unstable.
+    shed_steps: list[float] = []
+    for feature in (
+        "top_creepage_distance_mm",
+        "bottom_creepage_distance_mm",
+        "creepage_distance_mm",
+        "total_creepage_distance_mm",
+    ):
+        step = _normalized_feature_step(candidate, feature, bounds)
+        if step is not None:
+            shed_steps.append(-step)  # less creepage / fewer sheds -> positive
+    if shed_steps:
+        shed_effect = float(np.mean(shed_steps))
+        direction = "lower" if shed_effect > 0 else "higher"
+        add_rule(
+            3,
+            0.25 * shed_effect,
+            shed_effect,
+            f"{direction} creepage (shed-count proxy) is tentatively expected "
+            "to reduce stress at some locations",
+        )
+
+    def weighted_family(parts: list[tuple[float, float]]) -> float:
+        if not parts:
+            return 0.0
+        # Keep the absolute rank influence: a lone Rank 3 rule must remain much
+        # weaker than a lone Rank 1 rule. Two Rank 1 slots represent the separate
+        # shield- and conductor-diameter tendencies.
+        denominator = (
+            2.0 * float(weights.get("rank_1", 0.0))
+            + float(weights.get("rank_2", 0.0))
+            + float(weights.get("rank_3", 0.0))
+        )
+        return float(
+            sum(weight * effect for weight, effect in parts)
+            / max(denominator, EPS)
+        )
+
+    strongest_rank = min(applied_ranks) if applied_ranks else None
+    strength = {
+        1: "high-weight tendency present",
+        2: "medium-weight tendency present",
+        3: "low-weight/unstable tendency only",
+    }.get(strongest_rank, "no configured tendency changed")
+    return {
+        "internal": weighted_family(internal_parts),
+        "surface": weighted_family(surface_parts),
+        "evidence": " | ".join(evidence) if evidence else "No configured physics prior was activated.",
+        "strength": strength,
+    }
+
+
+def physics_model_agreement(row: pd.Series) -> str:
+    """Compare prior directions with learned surrogate directions."""
+    comparisons: list[int] = []
+    for family in ("internal", "surface"):
+        learned = float(row.get(f"{family}_stress_improvement", np.nan))
+        prior = float(row.get(f"physics_prior_{family}_effect", 0.0))
+        if pd.isna(learned) or abs(learned) <= 1e-3 or abs(prior) <= 1e-3:
+            continue
+        comparisons.append(1 if learned * prior > 0 else -1)
+    if not comparisons:
+        return "insufficient comparable learned/prior evidence"
+    if all(value > 0 for value in comparisons):
+        return "learned surrogates agree with the activated physics prior"
+    if all(value < 0 for value in comparisons):
+        return "learned surrogates conflict with the activated physics prior"
+    return "mixed agreement between learned surrogates and physics priors"
+
+
 def recommend(
     bundle: dict[str, Any],
     row: pd.Series,
@@ -1503,9 +2069,19 @@ def recommend(
         if col not in row:
             row[col] = np.nan
     bounds = local_bounds(row, bundle["training_reference"], cfg)
+    supported_features = {
+        feature for features_in_group in REDESIGN_FEATURE_GROUPS.values()
+        for feature in features_in_group
+    }
+    # Older model bundles may contain the broader mutable-rule set.  Restrict it
+    # here as well so the updated recommendation behavior applies immediately
+    # without requiring retraining solely to refresh serialized configuration.
+    bounds = {name: value for name, value in bounds.items() if name in supported_features}
     if not bounds:
         raise ValueError("No configured mutable numeric feature is present in both this row and training data.")
-    raw = generate_counterfactuals(row, bounds, n_candidates, cfg.max_features_changed, cfg.random_state)
+    raw = generate_counterfactuals(
+        row, bounds, n_candidates, 1, cfg.random_state
+    )
     raw = recompute_derived_geometry(raw)
     valid_mask, violation_text = [], []
     for _, candidate in raw.iterrows():
@@ -1532,6 +2108,7 @@ def recommend(
     candidates["predicted_pass_probability"] = model.predict_proba(candidates.reindex(columns=features))[:, 1]
     candidates["probability_improvement"] = candidates["predicted_pass_probability"] - base_probability
     changed_lists, direction_lists, delta_lists, costs = [], [], [], []
+    redesign_groups, redesign_priorities, action_keys = [], [], []
     for _, candidate in candidates.iterrows():
         changes, directions, deltas, cost = [], [], [], 0.0
         for name, (_, _, current, scale) in bounds.items():
@@ -1548,10 +2125,24 @@ def recommend(
         direction_lists.append(join_text(directions, "; "))
         delta_lists.append(join_text(deltas, "; "))
         costs.append(cost)
+        group = redesign_group_for_changes(changes)
+        redesign_groups.append(group)
+        redesign_priorities.append(REDESIGN_PRIORITY.get(group, 99))
+        action_keys.append(join_text([
+            f"{name}:{'increase' if float(candidate[name]) > bounds[name][2] else 'decrease'}"
+            for name in changes
+        ], ";"))
     candidates["changed_features"] = changed_lists
     candidates["directional_changes"] = direction_lists
     candidates["signed_feature_deltas"] = delta_lists
     candidates["normalized_change_cost"] = costs
+    candidates["redesign_group"] = redesign_groups
+    candidates["redesign_priority"] = redesign_priorities
+    candidates["redesign_action_key"] = action_keys
+    candidates["economic_change_cost"] = [
+        cost * REDESIGN_COST_MULTIPLIER.get(group, 2.0)
+        for cost, group in zip(costs, redesign_groups)
+    ]
     perspective_name, internal_weight, surface_weight = perspective_definition(perspective)
     internal_improvement, internal_columns = family_stress_improvement(
         candidates, row, trusted_responses, "internal"
@@ -1577,13 +2168,76 @@ def recommend(
     candidates["surface_stress_weight"] = surface_weight
     candidates["internal_stress_responses_used"] = join_text(internal_columns)
     candidates["surface_stress_responses_used"] = join_text(surface_columns)
-    # Pass probability remains the primary objective. The selected engineering
-    # perspective changes how the trusted surrogate stress reductions are ranked.
+    prior_rows = [
+        physics_prior_evidence(candidate, bounds, cfg)
+        for _, candidate in candidates.iterrows()
+    ]
+    candidates["physics_prior_internal_effect"] = [
+        item["internal"] for item in prior_rows
+    ]
+    candidates["physics_prior_surface_effect"] = [
+        item["surface"] for item in prior_rows
+    ]
+    candidates["physics_prior_score"] = (
+        internal_weight * candidates["physics_prior_internal_effect"]
+        + surface_weight * candidates["physics_prior_surface_effect"]
+    )
+    candidates["physics_prior_evidence"] = [
+        item["evidence"] for item in prior_rows
+    ]
+    candidates["physics_prior_strength"] = [
+        item["strength"] for item in prior_rows
+    ]
+
+    global_mean_column = find_response_column(trusted_responses, "global_e_mean")
+    base_global_mean = pd.to_numeric(
+        pd.Series([row.get(global_mean_column, np.nan) if global_mean_column else np.nan]),
+        errors="coerce",
+    ).iloc[0]
+    if global_mean_column is not None and pd.notna(base_global_mean):
+        predicted_global_mean = pd.to_numeric(
+            candidates[global_mean_column], errors="coerce"
+        )
+        global_scale = max(abs(float(base_global_mean)), EPS)
+        candidates["predicted_global_e_mean"] = predicted_global_mean
+        candidates["global_e_mean_improvement"] = (
+            (float(base_global_mean) - predicted_global_mean) / global_scale
+        ).clip(-2.0, 2.0)
+        candidates["global_e_mean_percent_change"] = (
+            100.0 * (predicted_global_mean - float(base_global_mean)) / global_scale
+        )
+        candidates["global_e_mean_surrogate_available"] = True
+    else:
+        candidates["predicted_global_e_mean"] = np.nan
+        candidates["global_e_mean_improvement"] = np.nan
+        candidates["global_e_mean_percent_change"] = np.nan
+        candidates["global_e_mean_surrogate_available"] = False
+    candidates["base_global_e_mean"] = base_global_mean
+
+    # Predicted global mean reduction is the primary learned objective.  Pass
+    # probability is retained only as secondary screening evidence.  Regional
+    # and perspective scores guard against hiding a large localized penalty.
+    global_weight = float(getattr(cfg, "recommendation_global_e_mean_weight", 0.70))
+    probability_weight = float(getattr(cfg, "recommendation_probability_weight", 0.05))
+    stress_weight = float(getattr(cfg, "recommendation_stress_weight", 0.15))
+    physics_weight = float(getattr(cfg, "recommendation_physics_prior_weight", 0.10))
+    # Bundles trained by the preceding script version serialize the old
+    # probability-first values (0.65/0.35/0.15).  Migrate those values at use
+    # time so an existing trained bundle immediately receives the requested
+    # global-E-mean-first behavior.
+    if probability_weight > 0.20 or global_weight <= probability_weight:
+        global_weight, probability_weight = 0.70, 0.05
+        stress_weight, physics_weight = 0.15, 0.10
     candidates["recommendation_score"] = (
-        cfg.recommendation_probability_weight * candidates["predicted_pass_probability"]
-        + cfg.recommendation_stress_weight
+        global_weight
+        * np.tanh(candidates["global_e_mean_improvement"].fillna(0.0))
+        + probability_weight
+        * np.tanh(5.0 * candidates["probability_improvement"])
+        + stress_weight
         * np.tanh(candidates["perspective_stress_improvement"])
-        - 0.025 * candidates["normalized_change_cost"]
+        + physics_weight
+        * np.tanh(candidates["physics_prior_score"])
+        - 0.02 * candidates["economic_change_cost"]
     )
     candidates["meets_probability_target"] = (
         candidates["predicted_pass_probability"] >= cfg.recommendation_target_probability
@@ -1597,12 +2251,16 @@ def recommend(
     )[0]
     candidates["base_design_confirmed_domain_warning"] = base_domain_reasons
     probability_gain = candidates["probability_improvement"] > 1e-6
-    probability_preserved = candidates["probability_improvement"] >= -0.01
-    weighted_stress_gain = candidates["perspective_stress_improvement"] > 1e-3
-    weighted_stress_not_worse = candidates["perspective_stress_improvement"] >= -1e-3
+    global_mean_gain = candidates["global_e_mean_improvement"].fillna(-np.inf) > 1e-3
+    internal_safe = candidates["internal_stress_improvement"].isna() | (
+        candidates["internal_stress_improvement"] >= -0.25
+    )
+    surface_safe = candidates["surface_stress_improvement"].isna() | (
+        candidates["surface_stress_improvement"] >= -0.25
+    )
+    candidates["localized_stress_guard_passed"] = internal_safe & surface_safe
     candidates["recommendation_qualifies"] = (
-        (probability_gain & weighted_stress_not_worse)
-        | (weighted_stress_gain & probability_preserved)
+        global_mean_gain & candidates["localized_stress_guard_passed"]
     )
     family_tradeoff = (
         candidates["internal_stress_improvement"].fillna(0.0)
@@ -1612,7 +2270,7 @@ def recommend(
         [
             candidates["recommendation_qualifies"] & family_tradeoff,
             candidates["recommendation_qualifies"],
-            probability_gain | weighted_stress_gain,
+            global_mean_gain | probability_gain,
         ],
         [
             "predicted_local_tradeoff_candidate",
@@ -1621,15 +2279,43 @@ def recommend(
         ],
         default="diagnostic_no_predicted_benefit",
     )
+    candidates["physics_model_agreement"] = candidates.apply(
+        physics_model_agreement, axis=1
+    )
     candidates["local_effect_summary"] = candidates.apply(summarize_local_effects, axis=1)
     candidates["recommendation_caveat"] = RECOMMENDATION_CAVEAT
-    return candidates.sort_values(
+    ranked = candidates.sort_values(
         [
-            "recommendation_qualifies", "meets_probability_target",
-            "recommendation_score", "normalized_change_cost",
+            "recommendation_qualifies", "redesign_priority",
+            "recommendation_score", "economic_change_cost",
         ],
-        ascending=[False, False, False, True],
-    ).head(n_results)
+        ascending=[False, True, False, True],
+    )
+    # Tree surrogates often assign identical predictions to many nearby samples.
+    # Keep the least costly representative of each equivalent physical action
+    # and learned-effect region instead of returning ten cosmetic duplicates.
+    ranked["_effect_signature"] = ranked.apply(
+        lambda item: (
+            item["redesign_action_key"],
+            round(float(item.get("predicted_global_e_mean", np.nan)), 5),
+            round(float(item.get("internal_stress_improvement", np.nan)), 3),
+            round(float(item.get("surface_stress_improvement", np.nan)), 3),
+            round(float(item.get("predicted_pass_probability", np.nan)), 4),
+        ),
+        axis=1,
+    )
+    ranked = ranked.drop_duplicates("_effect_signature", keep="first")
+    qualifying_ranked = ranked[ranked["recommendation_qualifies"]]
+    if not qualifying_ranked.empty:
+        # Reserve the first output slots for the best available member of each
+        # priority family. This prevents several shield samples from hiding a
+        # useful conductor or creepage alternative in a short three-row result.
+        family_leaders = qualifying_ranked.groupby(
+            "redesign_group", sort=False, as_index=False
+        ).head(1)
+        remaining = ranked.drop(index=family_leaders.index)
+        ranked = pd.concat([family_leaders, remaining], axis=0)
+    return ranked.drop(columns="_effect_signature").head(n_results)
 
 
 def prompt_yes_no(question: str, default: bool = False) -> bool:
@@ -1716,39 +2402,56 @@ def design_label(row: pd.Series, index: int) -> str:
 
 
 def print_recommendation_results(result: pd.DataFrame) -> None:
-    """Print directional, uncertainty-aware recommendation results."""
-    print("\nIMPORTANT INTERPRETATION:")
-    print(f"  {RECOMMENDATION_CAVEAT}")
-    print(
-        "  Positive stress-improvement scores mean predicted stress reduction; "
-        "negative scores mean predicted stress increase. Scores are normalized, "
-        "not percentage changes."
-    )
-    print(
-        "  Left/right instructions use the input vector convention that increasing "
-        "x moves right and decreasing x moves left."
-    )
+    """Print a short, decision-oriented redesign summary."""
+    if result.empty:
+        print("\nNo physically valid candidates were returned.")
+        return
     qualifying = bool(result["recommendation_qualifies"].any())
-    perspective_name = result.iloc[0]["assistance_perspective"]
+    base_probability = float(result.iloc[0]["base_pass_probability"])
+    threshold = float(result.iloc[0]["scenario_decision_threshold"])
+    print("\n=== REDESIGN RECOMMENDATION SUMMARY ===")
+    print("Primary objective: reduce predicted global mean E-field.")
+    print("Priority: shield first, conductor diameter second, creepage third.")
     if qualifying:
-        print(f"\nPredicted local redesign candidates under {perspective_name}:")
-        print(
-            "Candidates marked as tradeoffs improve the selected weighted objective "
-            "but worsen at least one stress family."
+        print("Result: model-supported local redesign options were found.")
+        display = (
+            result[result["recommendation_qualifies"]]
+            .sort_values(["redesign_priority", "recommendation_score"], ascending=[True, False])
+            .groupby("redesign_group", sort=False, as_index=False)
+            .head(1)
+            .head(3)
         )
     else:
+        print("Result: no candidate both lowered predicted global mean E-field and passed the localized-stress guard.")
+        display = result.head(1)
+    for rank, (_, candidate) in enumerate(display.iterrows(), start=1):
+        group = str(candidate.get("redesign_group", "other"))
+        label = REDESIGN_DISPLAY_LABEL.get(group, "Diagnostic candidate")
+        print(f"\n{rank}. {label}")
+        print(f"  Change: {candidate['directional_changes']}")
+        base_mean = float(candidate.get("base_global_e_mean", np.nan))
+        predicted_mean = float(candidate.get("predicted_global_e_mean", np.nan))
+        percent = float(candidate.get("global_e_mean_percent_change", np.nan))
+        if np.isfinite(base_mean) and np.isfinite(predicted_mean):
+            print(
+                f"  Global mean E-field: {base_mean:.4g} -> {predicted_mean:.4g} kV/mm "
+                f"({percent:+.1f}%)"
+            )
+        else:
+            print("  Global mean E-field: no recommendation-ready surrogate available")
         print(
-            f"\nNo qualifying local improvement was found under {perspective_name}. "
-            "The rows below are diagnostic search results and should not be treated "
-            "as redesign recommendations."
+            "  Regional check: "
+            f"{stress_effect_text(float(candidate['internal_stress_improvement']), 'internal')}; "
+            f"{stress_effect_text(float(candidate['surface_stress_improvement']), 'surface')}"
         )
-    display = [
-        "predicted_pass_probability", "probability_improvement",
-        "internal_stress_improvement", "surface_stress_improvement",
-        "perspective_stress_improvement", "directional_changes",
-        "local_effect_summary", "recommendation_status",
-    ]
-    print(result[display].to_string(index=False))
+        print(
+            f"  Risk screen (secondary): pass probability "
+            f"{float(candidate['predicted_pass_probability']):.3f} "
+            f"({float(candidate['probability_improvement']):+.3f}); "
+            f"decision threshold {threshold:.3f}"
+        )
+    print("\nNext step: resimulate the first applicable option in ELECTRO before engineering use.")
+    print("Localized stress may still govern failure even when global mean E-field decreases.")
 
 
 def interactive_design_assistance(
@@ -1756,7 +2459,7 @@ def interactive_design_assistance(
     df: pd.DataFrame,
     output_directory: str | Path,
     n_candidates: int = 5000,
-    n_results: int = 10,
+    n_results: int = 3,
 ) -> list[Path]:
     """Continuously evaluate designs until the user explicitly exits."""
     print("\n=== Optional design assistance ===")
@@ -1809,9 +2512,10 @@ def interactive_design_assistance(
         print(f"\nSelected design: {design_label(row, row_index)} (row {row_index})")
         print(f"Examination mode: {perspective_name}")
         print(f"Scenario model: {model_name}")
-        print(f"Prediction: more likely to {prediction}")
-        print(f"Predicted pass probability: {probability:.3f}")
-        print(f"Decision threshold: {threshold:.3f}")
+        print(
+            f"Screening result: more likely to {prediction} "
+            f"(pass probability {probability:.3f}; threshold {threshold:.3f})"
+        )
         print(
             "Interpretation warning: this is a learned, perspective-conditioned "
             "screening result—not a physical ground truth or test certification."
@@ -1861,6 +2565,12 @@ def feature_importance(model, X: pd.DataFrame, y: np.ndarray, seed: int) -> pd.D
 
 def train(args):
     cfg = load_config(args.config)
+    fold_type = normalize_fold_type(args.fold_type or cfg.fold_type)
+    cfg.fold_type = fold_type
+    feature_importance_mode = normalize_feature_importance_mode(
+        args.feature_importance_mode or cfg.feature_importance_mode
+    )
+    cfg.feature_importance_mode = feature_importance_mode
     data_path = resolve_data_path(args.data, "Select the input vector to train the ELECTRO model")
     print(f"Selected input vector: {data_path.resolve()}")
     df = read_input_vector(data_path)
@@ -1879,6 +2589,11 @@ def train(args):
     if not label:
         raise ValueError(f"Could not resolve pass/fail label. Columns: {list(df.columns)}")
     group = resolve_column(df.columns, cfg.group_column, GROUP_ALIASES)
+    if fold_type != "balanced" and not group:
+        raise ValueError(
+            f"{fold_type} requires parent_design_id (or another configured parent-family "
+            "group column) in the input vector."
+        )
     source_column = resolve_column(df.columns, "label_source", LABEL_SOURCE_ALIASES)
     if source_column:
         df[source_column] = normalize_label_source(df[source_column], df[label].notna())
@@ -1959,8 +2674,42 @@ def train(args):
         f"Loose-scenario labeled rows: {len(confirmed)} ({int(y_confirmed.sum())} pass, "
         f"{int((1-y_confirmed).sum())} fail); provenance: {label_source_counts}"
     )
+    print(
+        f"Fold type: {fold_type}; group column: {group or 'none (row-level fallback)'}"
+    )
+    active_custom_weights = {
+        feature: weight
+        for feature, weight in cfg.custom_feature_importance_weights.items()
+        if feature in X_confirmed.columns and weight > 0
+    }
+    if feature_importance_mode == "customized_feature_importance":
+        if not active_custom_weights:
+            raise ValueError(
+                "Customized feature importance was selected, but no configured "
+                "weighted feature exists in the classifier inputs."
+            )
+        configured_weight_total = sum(
+            cfg.custom_feature_importance_weights.values()
+        )
+        active_weight_total = sum(active_custom_weights.values())
+        print(
+            "Feature-importance mode: customized feature importance "
+            f"({len(active_custom_weights)} active weighted E-stress features; "
+            f"{active_weight_total / configured_weight_total:.1%} of configured "
+            "weight represented)"
+        )
+    else:
+        print("Feature-importance mode: machine learning (no expert-weighted score)")
     print(f"Features: {len(feature_columns)} ({len(numeric)} numeric, {len(categorical)} categorical)")
-    candidates = candidate_models(numeric, categorical, cfg.monotonic_constraints, cfg.random_state)
+    candidates = candidate_models(
+        numeric,
+        categorical,
+        cfg.monotonic_constraints,
+        cfg.random_state,
+        feature_importance_mode,
+        cfg.custom_feature_importance_weights,
+        cfg.custom_feature_importance_clip,
+    )
     sources = confirmed[source_column].reset_index(drop=True)
     scenario_masks = {
         "perspective_1_internal_priority": sources.isin(
@@ -1996,6 +2745,7 @@ def train(args):
                 scenario_groups,
                 candidates,
                 cfg,
+                fold_type,
             )
         except Exception as exc:
             if scenario_name == "loose_equal_weight":
@@ -2051,12 +2801,15 @@ def train(args):
     surrogate = fit_surrogates(df, surrogate_features, response_columns, cfg, group)
 
     importance = feature_importance(confirmed_model, X_confirmed, y_confirmed, cfg.random_state)
+    evaluation_indices = np.asarray(loose["evaluation_indices"], dtype=int)
+    evaluation_rows = confirmed.iloc[evaluation_indices].reset_index(drop=True)
     oof = pd.DataFrame({
-        "actual_pass_fail": y_confirmed,
-        "label_source": confirmed[source_column].astype(str).values,
+        "evaluation_row_index": evaluation_indices,
+        "actual_pass_fail": y_confirmed[evaluation_indices],
+        "label_source": evaluation_rows[source_column].astype(str).values,
     })
     if group:
-        oof[group] = confirmed[group].values
+        oof[group] = evaluation_rows[group].values
     for name, values in confirmed_predictions.items():
         oof[f"combined_label_probability__{name}"] = values
 
@@ -2073,6 +2826,8 @@ def train(args):
             "class_counts": scenario["class_counts"],
             "label_source_counts": scenario["label_source_counts"],
             "cv_method": scenario["cv_method"],
+            "fold_type": scenario["fold_type"],
+            "evaluation_row_count": scenario["evaluation_row_count"],
         }
         for name, scenario in perspective_models.items()
     }
@@ -2081,6 +2836,13 @@ def train(args):
         "created_unix": time.time(),
         "model_training_mode": "perspective_conditioned_label_scenarios",
         "field_data_mode": field_data_mode,
+        "feature_importance_mode": feature_importance_mode,
+        "custom_feature_importance": {
+            "score_column": CUSTOM_FEATURE_SCORE_COLUMN,
+            "configured_weights": cfg.custom_feature_importance_weights,
+            "active_weights": active_custom_weights,
+            "clip": cfg.custom_feature_importance_clip,
+        },
         "uses_q_data": use_q_data,
         "q_columns_ignored": [] if use_q_data else q_columns_in_vector,
         "config": cfg,
@@ -2106,6 +2868,8 @@ def train(args):
         "label_source_counts": label_source_counts,
         "suspect_labeled_rows_excluded": suspect_labeled_count,
         "cv_method": cv_name,
+        "fold_type": fold_type,
+        "evaluation_row_count": int(len(evaluation_indices)),
     }
     joblib.dump(bundle, output / "electro_model.joblib", compress=3)
     joblib.dump(bundle, output / "electro_model_combined_labels.joblib", compress=3)
@@ -2130,6 +2894,8 @@ def train(args):
         "selected_model": best_name,
         "model_training_mode": "perspective_conditioned_label_scenarios",
         "field_data_mode": field_data_mode,
+        "feature_importance_mode": feature_importance_mode,
+        "custom_feature_importance": bundle["custom_feature_importance"],
         "uses_q_data": use_q_data,
         "q_columns_available_in_input_vector": q_columns_in_vector,
         "q_columns_ignored": [] if use_q_data else q_columns_in_vector,
@@ -2143,6 +2909,9 @@ def train(args):
         "bootstrap_95_percent_intervals": intervals,
         "architecture_winners": best_by_family,
         "validation": cv_name,
+        "fold_type": fold_type,
+        "group_column_used_for_validation": group,
+        "evaluation_row_count": int(len(evaluation_indices)),
         "input_vector": str(data_path.resolve()),
         "run_folder": str(output.resolve()),
         "run_name": output.name,
@@ -2165,6 +2934,7 @@ def train(args):
                 if key in {
                     "model_name", "threshold", "row_count", "class_counts",
                     "label_source_counts", "cv_method",
+                    "fold_type", "evaluation_row_count",
                 }
             }
             for name, scenario in perspective_models.items()
@@ -2186,10 +2956,22 @@ def train(args):
             "Rows marked suspect_simulation are excluded from classifier training and validation but may still support surrogate fitting.",
             "Rows marked confirmed_borderline remain confirmed outcomes with reduced fitting influence.",
             "label_source preserves provenance, but it is excluded from predictors.",
+            (
+                "Customized feature importance adds one fold-fitted robust weighted "
+                "E-stress summary while retaining all original classifier inputs; "
+                "machine-learning mode omits that engineered summary."
+            ),
             "Scenario metrics measure agreement with confirmed outcomes plus the assumptions applicable to that scenario, not independently verified physical flashover performance.",
             "Hybrid weights and operating threshold are exploratory because they are selected from the same OOF predictions.",
-            "Counterfactual recommendations are decision support, not causal proof or engineering approval.",
-            "Directional counterfactual instructions describe local surrogate predictions, not ground truths; rerun ELECTRO to validate every candidate.",
+            (
+                "Directional parent-family holdout metrics use only the requested held-out "
+                "family; after evaluation, the saved deployment model is refit on all "
+                "trainable labeled rows."
+            ),
+            "Counterfactual recommendations primarily minimize predicted global_E_mean and are decision support, not causal proof or engineering approval.",
+            "Recommendation order reflects implementation cost: shield diameter/vertical height first, conductor diameter second, and creepage distance third.",
+            "Directional counterfactual instructions combine learned predictions with soft physics priors; rerun ELECTRO to validate every candidate and inspect localized stress.",
+            "A soft physics prior cannot make a candidate qualify without learned pass-probability or validated-surrogate evidence.",
             "Surrogates use only whitelisted pre-simulation geometry and operating-condition inputs.",
             "Surrogate metrics use design-grouped folds when a usable design ID is available.",
             "Only surrogates meeting configured R2 and median-baseline skill thresholds are propagated into recommendations.",
@@ -2314,6 +3096,26 @@ def build_parser():
         ),
     )
     p.add_argument(
+        "--fold-type",
+        choices=("balanced", "holdout-700", "holdout-non-700"),
+        help=(
+            "training validation strategy. balanced (the default) uses grouped, "
+            "stratified folds when parent groups are available; holdout-700 trains "
+            "on non-700 families and validates on the 700 family; "
+            "holdout-non-700 performs the reverse. If omitted, fold_type from the "
+            "config is used"
+        ),
+    )
+    p.add_argument(
+        "--feature-importance-mode",
+        choices=("machine-learning", "customized-feature-importance"),
+        help=(
+            "classifier feature treatment. machine-learning uses only the "
+            "original predictors; customized-feature-importance also adds the "
+            "fold-fitted weighted score defined by the JSON config"
+        ),
+    )
+    p.add_argument(
         "--output-dir", default="electro_results",
         help="parent directory; each training run receives a new timestamped subfolder",
     )
@@ -2336,7 +3138,7 @@ def build_parser():
     p.add_argument("--data", help="CSV/Excel design vector; omit to use the selection window")
     p.add_argument("--row-index", type=int, default=0)
     p.add_argument("--candidates", type=int, default=5000)
-    p.add_argument("--results", type=int, default=10)
+    p.add_argument("--results", type=int, default=3)
     p.add_argument(
         "--perspective", default="3",
         help="recommendation perspective: 1 internal priority, 2 surface priority, or 3 equal",
@@ -2347,7 +3149,7 @@ def build_parser():
     p.add_argument("--bundle", required=True, help="trained electro_model.joblib")
     p.add_argument("--data", help="CSV/Excel design vector; omit to use the selection window")
     p.add_argument("--candidates", type=int, default=5000)
-    p.add_argument("--results", type=int, default=10)
+    p.add_argument("--results", type=int, default=3)
     p.add_argument("--output-dir", default="electro_assistance_results")
     p.set_defaults(func=assist_command)
     return parser

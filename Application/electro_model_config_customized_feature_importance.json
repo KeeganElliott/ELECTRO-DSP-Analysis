@@ -1,0 +1,165 @@
+{
+  "label_column": "pass_fail",
+  "group_column": "parent_design_id",
+  "fold_type": "balanced",
+  "positive_label": 1,
+  "exclude_columns": [
+    "design_id",
+    "simulation_id",
+    "source_file",
+    "notes",
+    "pass_fail_label",
+    "label_source",
+    "label_provenance",
+    "label_confidence",
+    "label_weight"
+  ],
+  "immutable_columns": [
+    "parent_design_id",
+    "bushing_id",
+    "design_id",
+    "simulation_id",
+    "simulation_mode",
+    "impulse_polarity",
+    "simulation_voltage_kv",
+    "bil_voltage_kv",
+    "conductor_material",
+    "shield_material",
+    "shell_material",
+    "pass_fail"
+  ],
+  "mutable_rules": {
+    "conductor_diameter_mm": {
+      "relative_low": 0.85,
+      "relative_high": 1.15,
+      "monotonic": 0
+    },
+    "shield_diameter_mm": {
+      "relative_low": 0.85,
+      "relative_high": 1.15,
+      "monotonic": 0
+    },
+    "shield_length_mm": {
+      "relative_low": 0.8,
+      "relative_high": 1.2,
+      "monotonic": 0
+    },
+    "top_bulb_distance_to_nearest_shed_mm": {
+      "relative_low": 0.75,
+      "relative_high": 1.25,
+      "monotonic": 0
+    },
+    "bottom_bulb_distance_to_nearest_shed_mm": {
+      "relative_low": 0.75,
+      "relative_high": 1.25,
+      "monotonic": 0
+    },
+    "shell_mean_diameter_mm": {
+      "relative_low": 0.9,
+      "relative_high": 1.1,
+      "monotonic": 0
+    },
+    "top_creepage_distance_mm": {
+      "relative_low": 0.9,
+      "relative_high": 1.15,
+      "monotonic": 0
+    },
+    "bottom_creepage_distance_mm": {
+      "relative_low": 0.9,
+      "relative_high": 1.15,
+      "monotonic": 0
+    },
+    "top_shed_outward_delta_x_mm": {
+      "span_fraction": 0.15,
+      "monotonic": 0,
+      "positive": false
+    },
+    "top_shed_outward_delta_y_mm": {
+      "span_fraction": 0.15,
+      "monotonic": 0,
+      "positive": false
+    },
+    "bottom_shed_outward_delta_x_mm": {
+      "span_fraction": 0.15,
+      "monotonic": 0,
+      "positive": false
+    },
+    "bottom_shed_outward_delta_y_mm": {
+      "span_fraction": 0.15,
+      "monotonic": 0,
+      "positive": false
+    }
+  },
+  "response_patterns": [
+    "(^|_)global_[edpq]_(max|mean|p95|auc)$",
+    "(^|_)(conductor|shield|shell|top|bottom).*_[edpq]_(max|mean|p95|auc)$",
+    "surface_(bound_)?q",
+    "bound_charge",
+    "charge_(max|min|mean|p95|auc)"
+  ],
+  "surrogate_feature_patterns": [
+    "^(simulation_voltage|applied_voltage|rated_voltage|voltage_rating|bil_voltage).*$",
+    "^simulation_(type|mode).*$",
+    "^(voltage|impulse)_polarity.*$",
+    "^shield_present$",
+    ".*_material$",
+    ".*(diameter|length|creepage|distance|clearance|position).*",
+    ".*(delta_[xyz]|shed_count|number_of_sheds).*"
+  ],
+  "surrogate_min_r2": 0.1,
+  "surrogate_min_skill_vs_median": 0.1,
+  "confirmed_label_weight": 1.0,
+  "borderline_confirmed_label_weight": 0.75,
+  "assumed_label_weight": 0.5,
+  "monotonic_constraints": {
+    "conductor_diameter_mm": 0
+  },
+  "required_clearance_mm": 1.0,
+  "shell_wall_min_mm": 1.0,
+  "recommendation_target_probability": 0.8,
+  "recommendation_probability_weight": 0.65,
+  "recommendation_stress_weight": 0.35,
+  "recommendation_physics_prior_weight": 0.15,
+  "physics_rule_weights": {
+    "rank_1": 1.0,
+    "rank_2": 0.6,
+    "rank_3": 0.25
+  },
+  "feature_importance_mode": "customized_feature_importance",
+  "custom_feature_importance_weights": {
+    "global_E_mean": 0.3,
+    "shield_diameter_mm": 0.11,
+    "shield_length_mm": 0.08,
+    "conductor_diameter_mm": 0.08,
+    "top_bulb_distance_to_nearest_shed_mm": 0.05,
+    "bottom_bulb_distance_to_nearest_shed_mm": 0.05,
+    "top_creepage_distance_mm": 0.045,
+    "bottom_creepage_distance_mm": 0.045,
+    "shell_mean_diameter_mm": 0.0325,
+    "top_shed_outward_delta_x_mm": 0.0125,
+    "top_shed_outward_delta_y_mm": 0.0125,
+    "bottom_shed_outward_delta_x_mm": 0.0125,
+    "bottom_shed_outward_delta_y_mm": 0.0125,
+    "global_E_auc": 0.04,
+    "global_E_max": 0.025,
+    "global_E_p95": 0.025,
+    "top_stress_E_mean": 0.015,
+    "top_stress_E_max": 0.01,
+    "bottom_stress_E_p95": 0.01,
+    "bottom_stress_E_max": 0.0075,
+    "conductor_E_max": 0.0075,
+    "shield_E_max": 0.0075,
+    "E_curve1_max": 0.0025,
+    "E_curve2_max": 0.0025,
+    "top_stress_E_wavelet_high_freq_energy_ratio": 0.00125,
+    "bottom_stress_E_wavelet_high_freq_energy_ratio": 0.00125,
+    "conductor_E_fft_max_abs_dE_dd": 0.00125,
+    "shield_E_fft_max_abs_dE_dd": 0.00125
+  },
+  "custom_feature_importance_clip": 4.0,
+  "max_relative_change_per_feature": 0.25,
+  "max_features_changed": 3,
+  "cv_folds": 5,
+  "random_state": 2,
+  "future_optimizer": "reserved: Bayesian optimization or genetic algorithm after surrogate validation"
+}
