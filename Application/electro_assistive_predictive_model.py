@@ -94,13 +94,13 @@ RECOMMENDATION_CAVEAT = (
     "must be validated in a new ELECTRO simulation before engineering use."
 )
 
-# These priors express ranked engineering tendencies, not hard constraints.
-# Rank 1 receives the most influence and rank 3 the least.  They guide candidate
-# ordering while the learned classifier and validated surrogates remain primary.
+# These priors express the attached engineering table as soft tendencies, not
+# hard constraints.  Learned classifier/surrogate evidence remains dominant,
+# and no candidate is rejected solely for disagreeing with these directions.
 DEFAULT_PHYSICS_RULE_WEIGHTS: dict[str, float] = {
-    "rank_1": 1.00,
-    "rank_2": 0.60,
-    "rank_3": 0.25,
+    "diameter_stress_redistribution": 1.00,
+    "bulb_shed_hotspot_risk": 0.75,
+    "creepage_redistribution_uncertainty": 0.35,
 }
 
 # Optional expert-informed classifier feature profile.  The values form an
@@ -198,6 +198,7 @@ REDESIGN_DISPLAY_LABEL = {
     "conductor": "Conductor diameter adjustment",
     "creepage": "Creepage distance adjustment",
 }
+RECOMMENDATION_RESULT_COUNT = 3
 
 
 def canonical(name: str) -> str:
@@ -310,6 +311,16 @@ DEFAULT_MUTABLE_RULES: dict[str, dict[str, Any]] = {
     "bottom_creepage_distance_mm": {"relative_low": 0.90, "relative_high": 1.15, "monotonic": 0},
 }
 
+# Practical increments keep recommendations manufacturable and prevent
+# floating-point noise from being presented as a geometry redesign.
+DEFAULT_ENGINEERING_STEPS_MM: dict[str, float] = {
+    "shield_diameter_mm": 2.0,
+    "shield_length_mm": 5.0,
+    "conductor_diameter_mm": 1.0,
+    "top_creepage_distance_mm": 5.0,
+    "bottom_creepage_distance_mm": 5.0,
+}
+
 # Aliases allow the script to accept both the original human-readable vector and
 # the later snake_case automated vector.
 FEATURE_ALIASES = {
@@ -410,13 +421,18 @@ class ElectroConfig:
     # Global mean E-field is the primary recommendation objective.  Classifier
     # probability remains a secondary risk-screening signal because the current
     # data does not establish a confirmed -350 kV passing region.
-    recommendation_global_e_mean_weight: float = 0.70
+    recommendation_global_e_mean_weight: float = 0.55
     recommendation_probability_weight: float = 0.05
     recommendation_stress_weight: float = 0.15
-    recommendation_physics_prior_weight: float = 0.10
+    # The table-based guidance has enough influence to break weak/tied learned
+    # rankings, while the combined learned terms still hold 75% of the score.
+    recommendation_physics_prior_weight: float = 0.25
     physics_rule_weights: dict[str, float] = field(
         default_factory=lambda: copy.deepcopy(DEFAULT_PHYSICS_RULE_WEIGHTS)
     )
+    # "Aligned" has no universal numeric boundary.  This configurable local
+    # warning band is used only as a soft hotspot-risk signal.
+    shield_bulb_alignment_tolerance_mm: float = 5.0
     feature_importance_mode: str = "machine_learning"
     custom_feature_importance_weights: dict[str, float] = field(
         default_factory=lambda: copy.deepcopy(
@@ -425,7 +441,21 @@ class ElectroConfig:
     )
     custom_feature_importance_clip: float = 4.0
     max_relative_change_per_feature: float = 0.25
-    max_features_changed: int = 1
+    max_features_changed: int = 2
+    engineering_steps_mm: dict[str, float] = field(
+        default_factory=lambda: copy.deepcopy(DEFAULT_ENGINEERING_STEPS_MM)
+    )
+    recommendation_grid_fractions: list[float] = field(
+        default_factory=lambda: [0.25, 0.50, 0.75, 1.00]
+    )
+    clearance_target_quantile: float = 0.50
+    clearance_critical_quantile: float = 0.10
+    clearance_diagnosis_severity_threshold: float = 0.15
+    localized_stress_guard_limit: float = -0.25
+    probability_projection_min_coverage: float = 0.70
+    comparable_neighborhood_fraction: float = 0.10
+    comparable_neighborhood_min_rows: int = 3
+    recommendation_allow_two_variable_shield: bool = True
     cv_folds: int = 5
     random_state: int = RANDOM_STATE
     future_optimizer: str = "reserved: Bayesian optimization or genetic algorithm after surrogate validation"
@@ -447,9 +477,25 @@ def load_config(path: str | None) -> ElectroConfig:
     cfg.immutable_columns = [canonical(x) for x in cfg.immutable_columns]
     cfg.mutable_rules = {canonical(k): v for k, v in cfg.mutable_rules.items()}
     cfg.monotonic_constraints = {canonical(k): int(v) for k, v in cfg.monotonic_constraints.items()}
+    cfg.engineering_steps_mm = {
+        canonical(k): float(v) for k, v in cfg.engineering_steps_mm.items()
+    }
+    if any(value <= 0 for value in cfg.engineering_steps_mm.values()):
+        raise ValueError("Every engineering_steps_mm value must be positive.")
+    cfg.recommendation_grid_fractions = sorted({
+        float(value) for value in cfg.recommendation_grid_fractions
+        if 0 < float(value) <= 1.0
+    })
+    if not cfg.recommendation_grid_fractions:
+        raise ValueError("recommendation_grid_fractions must contain a value in (0, 1].")
     cfg.physics_rule_weights = {
         canonical(k): float(v) for k, v in cfg.physics_rule_weights.items()
     }
+    cfg.shield_bulb_alignment_tolerance_mm = float(
+        cfg.shield_bulb_alignment_tolerance_mm
+    )
+    if cfg.shield_bulb_alignment_tolerance_mm <= 0:
+        raise ValueError("shield_bulb_alignment_tolerance_mm must be positive.")
     cfg.feature_importance_mode = normalize_feature_importance_mode(
         cfg.feature_importance_mode
     )
@@ -645,7 +691,9 @@ def read_input_vector(path: str | Path) -> pd.DataFrame:
     unnamed = [c for c in frame.columns if canonical(c).startswith("unnamed")]
     if unnamed:
         frame = frame.drop(columns=unnamed)
-    return normalize_frame(frame)
+    # Derived clearance variables are first-class model inputs.  They are
+    # recomputed from source geometry rather than trusted as stale CSV values.
+    return recompute_derived_geometry(normalize_frame(frame))
 
 
 def resolve_column(columns: Sequence[str], requested: str, aliases: set[str]) -> str | None:
@@ -1629,30 +1677,177 @@ def local_bounds(row: pd.Series, df_reference: pd.DataFrame, cfg: ElectroConfig)
         else:
             low = rule.get("absolute_low", current * rule.get("relative_low", 1 - cfg.max_relative_change_per_feature))
             high = rule.get("absolute_high", current * rule.get("relative_high", 1 + cfg.max_relative_change_per_feature))
-        # Do not extrapolate beyond a modest 5% margin of observed training data.
-        low = max(float(low), float(observed.min() - 0.05 * span))
-        high = min(float(high), float(observed.max() + 0.05 * span))
+        observed_low = float(observed.min())
+        observed_high = float(observed.max())
+        margin_low = observed_low - 0.05 * span
+        margin_high = observed_high + 0.05 * span
+        if observed_low <= current <= observed_high:
+            # Ordinary cases stay close to the observed domain.
+            low = max(float(low), margin_low)
+            high = min(float(high), margin_high)
+        elif current < observed_low:
+            # An already out-of-domain deficient design must be allowed to move
+            # toward the training domain rather than producing empty bounds.
+            low = min(float(low), float(current))
+            high = min(max(float(high), observed_low), margin_high)
+        else:
+            low = max(min(float(low), observed_high), margin_low)
+            high = max(float(high), float(current))
         if high > low:
             result[name] = (low, high, float(current), float(max(EPS, observed.std())))
     return result
 
 
-def generate_counterfactuals(row: pd.Series, bounds, n: int, max_changed: int, seed: int):
-    rng = np.random.default_rng(seed)
-    names = list(bounds)
-    candidates = []
-    for _ in range(n):
-        # Object dtype safely accepts sampled floating-point geometry even when
-        # the source CSV happened to infer an all-integer row.
-        new = row.copy().astype(object)
-        k = int(rng.integers(1, min(max_changed, len(names)) + 1))
-        chosen = rng.choice(names, size=k, replace=False)
-        for name in chosen:
-            low, high, current, _ = bounds[name]
-            # Triangular sampling focuses on smaller, manufacturable changes.
-            new[name] = rng.triangular(low, current, high)
-        candidates.append(new)
-    return pd.DataFrame(candidates)
+def diagnose_geometry(
+    row: pd.Series,
+    reference: pd.DataFrame,
+    cfg: ElectroConfig,
+) -> dict[str, Any]:
+    """Diagnose the current geometry before selecting a redesign control."""
+    base = recompute_derived_geometry(pd.DataFrame([row])).iloc[0]
+    ref = recompute_derived_geometry(reference.copy())
+    current_clearance = pd.to_numeric(
+        pd.Series([base.get("conductor_to_shield_radial_clearance_mm", np.nan)]),
+        errors="coerce",
+    ).iloc[0]
+    conductor = pd.to_numeric(
+        pd.Series([base.get("conductor_diameter_mm", np.nan)]), errors="coerce"
+    ).iloc[0]
+    clearance_reference = pd.to_numeric(
+        ref.get("conductor_to_shield_radial_clearance_mm", pd.Series(dtype=float)),
+        errors="coerce",
+    ).dropna()
+    clearance_reference = clearance_reference[clearance_reference > 0]
+    target = float(cfg.required_clearance_mm)
+    critical = float(cfg.required_clearance_mm)
+    if not clearance_reference.empty:
+        target = max(
+            target,
+            float(clearance_reference.quantile(cfg.clearance_target_quantile)),
+        )
+        critical = max(
+            float(cfg.required_clearance_mm),
+            float(clearance_reference.quantile(cfg.clearance_critical_quantile)),
+        )
+    severity = 0.0
+    if pd.notna(current_clearance) and current_clearance < target:
+        denominator = max(target - critical, 0.25 * target, EPS)
+        severity = float(np.clip((target - float(current_clearance)) / denominator, 0.0, 1.0))
+    normalized = (
+        float(current_clearance) / float(conductor)
+        if pd.notna(current_clearance) and pd.notna(conductor) and abs(float(conductor)) > EPS
+        else np.nan
+    )
+    radial_deficiency = severity >= float(cfg.clearance_diagnosis_severity_threshold)
+    if radial_deficiency:
+        primary_control = "shield_diameter_mm"
+        preferred_direction = 1
+        diagnosis = (
+            "conductor-to-shield radial clearance is below the reference target; "
+            "increase radial shield position before evaluating secondary controls"
+        )
+    else:
+        primary_control = ""
+        preferred_direction = 0
+        diagnosis = (
+            "no severe radial-clearance deficiency was detected; compare shield controls "
+            "using learned regional-stress response and alignment checks"
+        )
+    correction_delta = (
+        max(0.0, 2.0 * (target - float(current_clearance)))
+        if pd.notna(current_clearance) else 0.0
+    )
+    return {
+        "primary_diagnosis": diagnosis,
+        "primary_control": primary_control,
+        "preferred_direction": preferred_direction,
+        "clearance_deficiency_detected": radial_deficiency,
+        "clearance_current_mm": float(current_clearance) if pd.notna(current_clearance) else np.nan,
+        "clearance_target_mm": target,
+        "clearance_critical_mm": critical,
+        "normalized_clearance": normalized,
+        "deficiency_severity": severity,
+        "target_control_delta_mm": correction_delta,
+    }
+
+
+def _snap_candidate_value(value: float, current: float, step: float) -> float:
+    delta = value - current
+    snapped = np.sign(delta) * max(step, round(abs(delta) / step) * step)
+    return float(current + snapped)
+
+
+def generate_counterfactuals(
+    row: pd.Series,
+    bounds: dict[str, tuple[float, float, float, float]],
+    n: int,
+    max_changed: int,
+    seed: int,
+    cfg: ElectroConfig | None = None,
+    diagnosis: dict[str, Any] | None = None,
+) -> pd.DataFrame:
+    """Generate a deterministic, manufacturable engineering grid.
+
+    ``seed`` is retained for call compatibility; grid generation is deliberate
+    rather than random.  The candidate count is now an evaluation budget.
+    """
+    del seed
+    cfg = cfg or ElectroConfig()
+    diagnosis = diagnosis or {}
+    candidates: list[pd.Series] = []
+    values_by_feature: dict[str, list[float]] = {}
+    fractions = list(cfg.recommendation_grid_fractions)
+
+    for name, (low, high, current, _) in bounds.items():
+        step = float(cfg.engineering_steps_mm.get(name, 1.0))
+        values: set[float] = set()
+        for direction, endpoint in ((-1.0, low), (1.0, high)):
+            available = abs(float(endpoint) - current)
+            if available + EPS < step:
+                continue
+            for fraction in fractions:
+                proposed = current + direction * available * fraction
+                snapped = _snap_candidate_value(proposed, current, step)
+                if low - EPS <= snapped <= high + EPS and abs(snapped - current) >= step - EPS:
+                    values.add(round(snapped, 10))
+
+        if name == diagnosis.get("primary_control"):
+            preferred = int(diagnosis.get("preferred_direction", 0))
+            correction = float(diagnosis.get("target_control_delta_mm", 0.0))
+            for fraction in fractions:
+                proposed = current + preferred * max(step, correction * fraction)
+                snapped = _snap_candidate_value(proposed, current, step)
+                if low - EPS <= snapped <= high + EPS:
+                    values.add(round(snapped, 10))
+
+        values_by_feature[name] = sorted(values, key=lambda value: abs(value - current))
+        for value in values_by_feature[name]:
+            new = row.copy().astype(object)
+            new[name] = value
+            candidates.append(new)
+
+    if (
+        max_changed >= 2
+        and cfg.recommendation_allow_two_variable_shield
+        and "shield_diameter_mm" in values_by_feature
+        and "shield_length_mm" in values_by_feature
+    ):
+        radial_values = values_by_feature["shield_diameter_mm"]
+        if diagnosis.get("clearance_deficiency_detected"):
+            radial_values = [
+                value for value in radial_values
+                if value > bounds["shield_diameter_mm"][2]
+            ]
+        for radial in radial_values[-2:]:
+            for vertical in values_by_feature["shield_length_mm"][:2]:
+                new = row.copy().astype(object)
+                new["shield_diameter_mm"] = radial
+                new["shield_length_mm"] = vertical
+                candidates.append(new)
+
+    if not candidates:
+        return pd.DataFrame(columns=row.index)
+    return pd.DataFrame(candidates).drop_duplicates().head(max(1, int(n)))
 
 
 def redesign_group_for_feature(feature: str) -> str | None:
@@ -1668,9 +1863,80 @@ def redesign_group_for_changes(changes: Sequence[str]) -> str:
     """Classify a candidate; mixed/unsupported packages sort behind known groups."""
     groups = [redesign_group_for_feature(name) for name in changes]
     groups = [group for group in groups if group is not None]
-    if len(groups) == 1 and len(changes) == 1:
+    if groups and len(groups) == len(changes) and len(set(groups)) == 1:
         return groups[0]
     return "other"
+
+
+def redesign_candidate_type_for_changes(changes: Sequence[str]) -> str:
+    """Return the specific geometry control changed by one candidate.
+
+    Candidate diversity is intentionally based on the mutable feature, not the
+    broad redesign family or movement direction.  In particular,
+    ``shield_length_mm`` (vertical movement) and ``shield_diameter_mm``
+    (radial movement) are separate recommendation types.
+    """
+    canonical_changes = [canonical(name) for name in changes]
+    if set(canonical_changes) == {"shield_diameter_mm", "shield_length_mm"}:
+        return "combined_shield_movement"
+    if len(canonical_changes) != 1:
+        return "mixed_or_unknown"
+    return {
+        "shield_length_mm": "shield_vertical_movement",
+        "shield_diameter_mm": "shield_radial_movement",
+        "conductor_diameter_mm": "conductor_diameter",
+        "top_creepage_distance_mm": "top_creepage_distance",
+        "bottom_creepage_distance_mm": "bottom_creepage_distance",
+    }.get(canonical_changes[0], canonical_changes[0])
+
+
+def select_diverse_recommendations(
+    ranked: pd.DataFrame,
+    n_results: int = RECOMMENDATION_RESULT_COUNT,
+) -> pd.DataFrame:
+    """Preserve ranked priority while allowing at most two of one type."""
+    if ranked.empty or n_results <= 0:
+        return ranked.head(0).copy()
+
+    # Candidate frames are assembled from several one-control searches and can
+    # therefore contain duplicate pandas index labels.  Selecting stored labels
+    # with ``.loc`` can expand one chosen label back into several rows, bypassing
+    # the quota below.  Use a unique positional index for the final selection.
+    working = ranked.reset_index(drop=True)
+    selected_positions: list[int] = []
+    type_counts: dict[str, int] = {}
+
+    for position, item in working.iterrows():
+        candidate_type = str(item.get("redesign_candidate_type", "")).strip()
+        if not candidate_type or candidate_type.lower() == "nan":
+            changes = [
+                value.strip()
+                for value in str(item.get("changed_features", "")).split(",")
+                if value.strip()
+            ]
+            candidate_type = redesign_candidate_type_for_changes(changes)
+        if type_counts.get(candidate_type, 0) >= 2:
+            continue
+        working.at[position, "redesign_candidate_type"] = candidate_type
+        selected_positions.append(position)
+        type_counts[candidate_type] = type_counts.get(candidate_type, 0) + 1
+        if len(selected_positions) >= n_results:
+            break
+
+    selected = working.iloc[selected_positions].copy()
+    selected_type_counts = selected["redesign_candidate_type"].value_counts()
+    if not selected_type_counts.empty and int(selected_type_counts.max()) > 2:
+        raise RuntimeError(
+            "Recommendation diversity validation failed: more than two "
+            "candidates use the same geometry control."
+        )
+    selected["candidate_rank"] = np.arange(1, len(selected) + 1)
+    selected["candidate_selection_role"] = np.where(
+        selected["recommendation_qualifies"],
+        "model_supported_redesign",
+        "diagnostic_diverse_alternative",
+    )
+    return selected
 
 
 def find_response_column(columns: Iterable[str], target: str) -> str | None:
@@ -1689,6 +1955,10 @@ def recompute_derived_geometry(frame: pd.DataFrame) -> pd.DataFrame:
     top_creep, bottom_creep = numeric("top_creepage_distance_mm"), numeric("bottom_creepage_distance_mm")
     if conductor is not None and shield is not None:
         out["conductor_to_shield_radial_clearance_mm"] = (shield - conductor) / 2.0
+        out["conductor_to_shield_clearance_ratio"] = (
+            out["conductor_to_shield_radial_clearance_mm"]
+            / conductor.replace(0, np.nan)
+        )
     if shield is not None and shell is not None:
         out["shield_to_shell_radial_clearance_mm"] = (shell - shield) / 2.0
     if shield_length is not None and conductor_length is not None:
@@ -1736,6 +2006,72 @@ def outside_domain_reasons(df: pd.DataFrame, domain: dict[str, dict[str, Any]]) 
         for i in np.flatnonzero(mask.to_numpy()):
             per_row[int(i)].append(message)
     return [join_text(reasons, "; ") for reasons in per_row]
+
+
+def confidence_label(score: float) -> str:
+    if score >= 0.75:
+        return "high"
+    if score >= 0.45:
+        return "moderate"
+    return "low"
+
+
+def candidate_domain_support(
+    candidate: pd.Series,
+    changed_features: Sequence[str],
+    reference: pd.DataFrame,
+    cfg: ElectroConfig,
+) -> tuple[float, int, str]:
+    """Estimate local interpolation support using only changed controls."""
+    masks: list[np.ndarray] = []
+    outside: list[str] = []
+    for feature in changed_features:
+        if feature not in reference:
+            outside.append(f"{feature} absent from training reference")
+            continue
+        values = pd.to_numeric(reference[feature], errors="coerce")
+        current = pd.to_numeric(
+            pd.Series([candidate.get(feature, np.nan)]), errors="coerce"
+        ).iloc[0]
+        known = values.notna()
+        if pd.isna(current) or not known.any():
+            outside.append(f"{feature} has insufficient numeric support")
+            continue
+        span = max(float(values[known].max() - values[known].min()), EPS)
+        tolerance = max(
+            float(cfg.engineering_steps_mm.get(feature, 1.0)),
+            float(cfg.comparable_neighborhood_fraction) * span,
+        )
+        masks.append((known & ((values - float(current)).abs() <= tolerance)).to_numpy())
+        if current < values[known].min() or current > values[known].max():
+            outside.append(f"{feature} extrapolates beyond observed values")
+    if not masks:
+        return 0.0, 0, join_text(outside, "; ") or "no comparable geometry fields"
+    comparable = int(np.logical_and.reduce(masks).sum())
+    minimum = max(1, int(cfg.comparable_neighborhood_min_rows))
+    score = float(np.clip(comparable / minimum, 0.0, 1.0))
+    if outside:
+        score *= 0.35
+    note = join_text(outside, "; ") if outside else f"{comparable} comparable training rows"
+    return score, comparable, note
+
+
+def surrogate_outcome_support(
+    surrogate: SurrogateSet | None,
+    responses: Sequence[str],
+) -> float:
+    if surrogate is None or surrogate.validation.empty or not responses:
+        return 0.0
+    validation = surrogate.validation.set_index("response")
+    scores: list[float] = []
+    for response in responses:
+        if response not in validation.index:
+            continue
+        row = validation.loc[response]
+        r2 = max(0.0, float(row.get("r2", 0.0)))
+        skill = max(0.0, float(row.get("skill_vs_median", 0.0)))
+        scores.append(min(1.0, r2 / 0.60) * min(1.0, skill / 0.50))
+    return float(np.mean(scores)) if scores else 0.0
 
 
 def perspective_definition(choice: str) -> tuple[str, float, float]:
@@ -1850,7 +2186,9 @@ def stress_effect_text(value: float, label: str) -> str:
 
 def summarize_local_effects(row: pd.Series) -> str:
     probability_delta = float(row["probability_improvement"])
-    if probability_delta > 1e-6:
+    if pd.isna(probability_delta):
+        probability_text = "candidate pass probability unavailable"
+    elif probability_delta > 1e-6:
         probability_text = f"pass probability predicted higher ({probability_delta:+.3f})"
     elif probability_delta < -1e-6:
         probability_text = f"pass probability predicted lower ({probability_delta:+.3f})"
@@ -1892,101 +2230,99 @@ def physics_prior_evidence(
     bounds: dict[str, tuple[float, float, float, float]],
     cfg: ElectroConfig,
 ) -> dict[str, Any]:
-    """Score soft, ranked physics tendencies for one local redesign candidate.
+    """Score the table's directional relationships as soft local guidance.
 
-    Positive family effects mean the prior expects stress to decrease.  The
-    values are directional evidence only; they are not predicted percentages.
-    Each physical rule is averaged across its available top/bottom proxies so a
-    design with more populated columns does not receive extra influence.
+    Positive internal/surface values mean the guidance expects lower stress.
+    Values are bounded directional evidence, never predicted percentages.  The
+    priors affect ranking only: learned responses may override them, and they
+    never make a candidate qualify or fail a safety guard by themselves.
     """
-    # getattr keeps recommendation compatible with bundles trained before this
-    # soft-prior layer was added.
-    weights = getattr(
-        cfg, "physics_rule_weights", DEFAULT_PHYSICS_RULE_WEIGHTS
-    )
-    internal_parts: list[tuple[float, float]] = []
-    surface_parts: list[tuple[float, float]] = []
+    weights = getattr(cfg, "physics_rule_weights", DEFAULT_PHYSICS_RULE_WEIGHTS)
+
+    def rule_weight(name: str, legacy_rank: int) -> float:
+        """Read named weights while remaining compatible with older bundles."""
+        if name in weights:
+            return max(0.0, float(weights[name]))
+        legacy_name = f"rank_{legacy_rank}"
+        if legacy_name in weights:
+            return max(0.0, float(weights[legacy_name]))
+        return float(DEFAULT_PHYSICS_RULE_WEIGHTS[name])
+
+    diameter_weight = rule_weight("diameter_stress_redistribution", 1)
+    alignment_weight = rule_weight("bulb_shed_hotspot_risk", 2)
+    creepage_weight = rule_weight("creepage_redistribution_uncertainty", 3)
+    internal_effect = 0.0
+    surface_effect = 0.0
+    uncertainty_penalty = 0.0
     evidence: list[str] = []
-    applied_ranks: list[int] = []
 
-    def add_rule(
-        rank: int,
-        internal_effect: float,
-        surface_effect: float,
-        explanation: str,
-    ) -> None:
-        weight = float(weights.get(f"rank_{rank}", 0.0))
-        if weight <= 0 or (
-            abs(internal_effect) <= 1e-8 and abs(surface_effect) <= 1e-8
-        ):
-            return
-        internal_parts.append((weight, float(internal_effect)))
-        surface_parts.append((weight, float(surface_effect)))
-        evidence.append(f"Rank {rank}: {explanation}")
-        applied_ranks.append(rank)
+    def local_effect(step: float) -> float:
+        # Saturation deliberately prevents a larger geometric jump from making
+        # the engineering tendency behave like a hard monotonic law.
+        return float(np.tanh(step))
 
-    shield_step = _normalized_feature_step(
-        candidate, "shield_diameter_mm", bounds
-    )
-    if shield_step is not None:
+    shield_step = _normalized_feature_step(candidate, "shield_diameter_mm", bounds)
+    if shield_step is not None and diameter_weight > 0:
+        effect = local_effect(shield_step)
+        internal_effect += diameter_weight * effect
+        surface_effect -= diameter_weight * effect
         direction = "larger/right" if shield_step > 0 else "smaller/left"
-        add_rule(
-            1,
-            shield_step,
-            -shield_step,
-            f"{direction} shield diameter is expected to reduce "
-            f"{'internal' if shield_step > 0 else 'surface'} stress while "
-            f"increasing {'surface' if shield_step > 0 else 'internal'} stress",
+        evidence.append(
+            f"{direction} shield diameter: guidance favors lower "
+            f"{'internal' if shield_step > 0 else 'surface'} stress and warns of "
+            f"higher {'surface' if shield_step > 0 else 'internal'} stress"
         )
 
     conductor_step = _normalized_feature_step(
         candidate, "conductor_diameter_mm", bounds
     )
-    if conductor_step is not None:
+    if conductor_step is not None and diameter_weight > 0:
+        effect = local_effect(conductor_step)
+        internal_effect += diameter_weight * effect
+        surface_effect -= diameter_weight * effect
         direction = "larger" if conductor_step > 0 else "smaller"
-        add_rule(
-            1,
-            conductor_step,
-            -conductor_step,
-            f"{direction} conductor diameter is expected to reduce "
-            f"{'internal' if conductor_step > 0 else 'surface'} stress while "
-            f"increasing {'surface' if conductor_step > 0 else 'internal'} stress",
+        evidence.append(
+            f"{direction} conductor diameter: guidance favors lower "
+            f"{'internal' if conductor_step > 0 else 'surface'} stress and warns "
+            "that stress is redistributed rather than reduced everywhere"
         )
 
-    # A larger bulb-to-nearest-shed distance, or a larger absolute outward
-    # offset, moves the geometry away from an in-line condition. Prefer the
-    # explicit distance fields; use signed outward offsets only as fallbacks.
-    alignment_steps: list[float] = []
+    # Alignment is a local surface-hotspot warning, not an internal-stress rule.
+    # Use the closest available top/bottom proxy.  The tolerance is configurable
+    # because the table intentionally does not claim a universal threshold.
+    tolerance = float(getattr(cfg, "shield_bulb_alignment_tolerance_mm", 5.0))
+    alignment_distances: list[float] = []
     for side in ("top", "bottom"):
-        distance_name = f"{side}_bulb_distance_to_nearest_shed_mm"
-        step = _normalized_feature_step(candidate, distance_name, bounds)
-        if step is None:
-            step = _normalized_feature_step(
-                candidate,
-                f"{side}_shed_outward_delta_y_mm",
-                bounds,
-                absolute_magnitude=True,
+        for name in (
+            f"{side}_bulb_distance_to_nearest_shed_mm",
+            f"{side}_shed_outward_delta_y_mm",
+        ):
+            value = pd.to_numeric(
+                pd.Series([candidate.get(name, np.nan)]), errors="coerce"
+            ).iloc[0]
+            if pd.notna(value):
+                alignment_distances.append(abs(float(value)))
+                break
+    alignment_risk = 0.0
+    if alignment_distances:
+        nearest = min(alignment_distances)
+        alignment_risk = float(np.clip(1.0 - nearest / max(tolerance, EPS), 0.0, 1.0))
+        if alignment_risk > 0 and alignment_weight > 0:
+            # Apply the hotspot warning most directly to shield redesigns.  It
+            # remains visible but does not determine pass/fail qualification.
+            group = str(candidate.get("redesign_group", ""))
+            applicability = 1.0 if group == "shield" else 0.35
+            surface_effect -= alignment_weight * applicability * alignment_risk
+            evidence.append(
+                f"shield bulb is within the {tolerance:g} mm alignment warning "
+                "band; check the local surface peak against the nearest shed"
             )
-        if step is not None:
-            alignment_steps.append(step)
-    if alignment_steps:
-        alignment_effect = float(np.mean(alignment_steps))
-        condition = (
-            "farther from in-line bulb/shed alignment"
-            if alignment_effect > 0
-            else "closer to in-line bulb/shed alignment"
-        )
-        add_rule(
-            2,
-            0.35 * alignment_effect,
-            alignment_effect,
-            f"geometry moves {condition}; in-line alignment is treated as "
-            "more stress-prone",
-        )
 
-    # Creepage is a continuous proxy for shed count in the current vector.  This
-    # deliberately remains low weight because the observed response is unstable.
-    shed_steps: list[float] = []
+    # The table provides no universal beneficial direction for creepage.  Do
+    # not reward either sign.  Instead apply a modest uncertainty penalty so a
+    # weak/tied surrogate cannot present creepage redistribution as a guaranteed
+    # everywhere stress reduction.
+    creepage_steps: list[float] = []
     for feature in (
         "top_creepage_distance_mm",
         "bottom_creepage_distance_mm",
@@ -1995,43 +2331,30 @@ def physics_prior_evidence(
     ):
         step = _normalized_feature_step(candidate, feature, bounds)
         if step is not None:
-            shed_steps.append(-step)  # less creepage / fewer sheds -> positive
-    if shed_steps:
-        shed_effect = float(np.mean(shed_steps))
-        direction = "lower" if shed_effect > 0 else "higher"
-        add_rule(
-            3,
-            0.25 * shed_effect,
-            shed_effect,
-            f"{direction} creepage (shed-count proxy) is tentatively expected "
-            "to reduce stress at some locations",
+            creepage_steps.append(abs(local_effect(step)))
+    if creepage_steps and creepage_weight > 0:
+        uncertainty_penalty = creepage_weight * float(np.mean(creepage_steps))
+        evidence.append(
+            "creepage change: guidance treats internal stress as mostly unaffected "
+            "and surface stress as redistributed, with no guaranteed net reduction"
         )
 
-    def weighted_family(parts: list[tuple[float, float]]) -> float:
-        if not parts:
-            return 0.0
-        # Keep the absolute rank influence: a lone Rank 3 rule must remain much
-        # weaker than a lone Rank 1 rule. Two Rank 1 slots represent the separate
-        # shield- and conductor-diameter tendencies.
-        denominator = (
-            2.0 * float(weights.get("rank_1", 0.0))
-            + float(weights.get("rank_2", 0.0))
-            + float(weights.get("rank_3", 0.0))
-        )
-        return float(
-            sum(weight * effect for weight, effect in parts)
-            / max(denominator, EPS)
-        )
-
-    strongest_rank = min(applied_ranks) if applied_ranks else None
-    strength = {
-        1: "high-weight tendency present",
-        2: "medium-weight tendency present",
-        3: "low-weight/unstable tendency only",
-    }.get(strongest_rank, "no configured tendency changed")
+    # Normalize against the strongest configured rule, not merely the rule that
+    # happened to activate. This preserves the intentionally lower influence of
+    # alignment and creepage guidance when either appears alone.
+    normalization = max(diameter_weight, alignment_weight, creepage_weight, EPS)
+    internal_effect = float(np.clip(internal_effect / normalization, -1.0, 1.0))
+    surface_effect = float(np.clip(surface_effect / normalization, -1.0, 1.0))
+    uncertainty_penalty = float(np.clip(uncertainty_penalty / normalization, 0.0, 1.0))
+    strength = (
+        "weighted table guidance activated"
+        if evidence else "no table relationship was activated for this change"
+    )
     return {
-        "internal": weighted_family(internal_parts),
-        "surface": weighted_family(surface_parts),
+        "internal": internal_effect,
+        "surface": surface_effect,
+        "uncertainty_penalty": uncertainty_penalty,
+        "alignment_hotspot_risk": alignment_risk,
         "evidence": " | ".join(evidence) if evidence else "No configured physics prior was activated.",
         "strength": strength,
     }
@@ -2055,6 +2378,23 @@ def physics_model_agreement(row: pd.Series) -> str:
     return "mixed agreement between learned surrogates and physics priors"
 
 
+def ensure_recommendation_config(cfg: ElectroConfig) -> ElectroConfig:
+    """Add recommendation settings to model bundles created by older versions."""
+    defaults = ElectroConfig()
+    names = (
+        "engineering_steps_mm", "recommendation_grid_fractions",
+        "clearance_target_quantile", "clearance_critical_quantile",
+        "clearance_diagnosis_severity_threshold", "localized_stress_guard_limit",
+        "probability_projection_min_coverage", "comparable_neighborhood_fraction",
+        "comparable_neighborhood_min_rows", "recommendation_allow_two_variable_shield",
+        "max_features_changed",
+    )
+    for name in names:
+        if not hasattr(cfg, name):
+            setattr(cfg, name, copy.deepcopy(getattr(defaults, name)))
+    return cfg
+
+
 def recommend(
     bundle: dict[str, Any],
     row: pd.Series,
@@ -2062,13 +2402,14 @@ def recommend(
     n_results: int,
     perspective: str = "3",
 ):
-    cfg: ElectroConfig = bundle["config"]
+    cfg: ElectroConfig = ensure_recommendation_config(bundle["config"])
     row = normalize_frame(pd.DataFrame([row])).iloc[0]
     features = bundle["feature_columns"]
     for col in features:
         if col not in row:
             row[col] = np.nan
-    bounds = local_bounds(row, bundle["training_reference"], cfg)
+    reference = bundle["training_reference"]
+    bounds = local_bounds(row, reference, cfg)
     supported_features = {
         feature for features_in_group in REDESIGN_FEATURE_GROUPS.values()
         for feature in features_in_group
@@ -2079,8 +2420,32 @@ def recommend(
     bounds = {name: value for name, value in bounds.items() if name in supported_features}
     if not bounds:
         raise ValueError("No configured mutable numeric feature is present in both this row and training data.")
+    diagnosis = diagnose_geometry(row, reference, cfg)
+    # A severe clearance deficiency may require a movement beyond the ordinary
+    # local surrogate window.  Permit the diagnosed correction as an explicitly
+    # low-domain-support evaluation point, capped by available shell clearance.
+    primary = str(diagnosis.get("primary_control", ""))
+    if primary in bounds and diagnosis.get("clearance_deficiency_detected", False):
+        low, high, current, scale = bounds[primary]
+        diagnosed_high = current + float(diagnosis.get("target_control_delta_mm", 0.0))
+        shell = pd.to_numeric(
+            pd.Series([row.get("shell_mean_diameter_mm", np.nan)]), errors="coerce"
+        ).iloc[0]
+        if pd.notna(shell):
+            diagnosed_high = min(
+                diagnosed_high,
+                float(shell) - 2.0 * float(cfg.shell_wall_min_mm),
+            )
+        if diagnosed_high > high:
+            bounds[primary] = (low, diagnosed_high, current, scale)
     raw = generate_counterfactuals(
-        row, bounds, n_candidates, 1, cfg.random_state
+        row,
+        bounds,
+        n_candidates,
+        min(2, max(1, int(cfg.max_features_changed))),
+        cfg.random_state,
+        cfg,
+        diagnosis,
     )
     raw = recompute_derived_geometry(raw)
     valid_mask, violation_text = [], []
@@ -2105,10 +2470,42 @@ def recommend(
         prediction_components_for_perspective(bundle, perspective)
     )
     base_probability = float(model.predict_proba(pd.DataFrame([row]).reindex(columns=features))[:, 1][0])
-    candidates["predicted_pass_probability"] = model.predict_proba(candidates.reindex(columns=features))[:, 1]
-    candidates["probability_improvement"] = candidates["predicted_pass_probability"] - base_probability
+    classifier_response_features = [
+        feature for feature in features
+        if surrogate is not None and feature in surrogate.response_columns
+    ]
+    updated_classifier_responses = [
+        feature for feature in classifier_response_features if feature in trusted_responses
+    ]
+    projection_coverage = (
+        len(updated_classifier_responses) / len(classifier_response_features)
+        if classifier_response_features else 0.0
+    )
+    projected_global_mean = find_response_column(
+        updated_classifier_responses, "global_e_mean"
+    )
+    probability_projection_available = bool(
+        projected_global_mean is not None
+        and projection_coverage >= float(cfg.probability_projection_min_coverage)
+    )
+    if probability_projection_available:
+        projected_probability = model.predict_proba(
+            candidates.reindex(columns=features)
+        )[:, 1]
+        candidates["predicted_pass_probability"] = projected_probability
+        candidates["probability_improvement"] = projected_probability - base_probability
+    else:
+        candidates["predicted_pass_probability"] = np.nan
+        candidates["probability_improvement"] = np.nan
+    candidates["probability_projection_available"] = probability_projection_available
+    candidates["probability_projection_coverage"] = projection_coverage
+    candidates["probability_projection_note"] = (
+        "candidate-specific classifier response inputs were updated"
+        if probability_projection_available
+        else "not shown because recommendation-ready surrogates do not cover enough classifier response inputs"
+    )
     changed_lists, direction_lists, delta_lists, costs = [], [], [], []
-    redesign_groups, redesign_priorities, action_keys = [], [], []
+    redesign_groups, redesign_priorities, action_keys, candidate_types = [], [], [], []
     for _, candidate in candidates.iterrows():
         changes, directions, deltas, cost = [], [], [], 0.0
         for name, (_, _, current, scale) in bounds.items():
@@ -2128,6 +2525,7 @@ def recommend(
         group = redesign_group_for_changes(changes)
         redesign_groups.append(group)
         redesign_priorities.append(REDESIGN_PRIORITY.get(group, 99))
+        candidate_types.append(redesign_candidate_type_for_changes(changes))
         action_keys.append(join_text([
             f"{name}:{'increase' if float(candidate[name]) > bounds[name][2] else 'decrease'}"
             for name in changes
@@ -2139,10 +2537,53 @@ def recommend(
     candidates["redesign_group"] = redesign_groups
     candidates["redesign_priority"] = redesign_priorities
     candidates["redesign_action_key"] = action_keys
+    candidates["redesign_candidate_type"] = candidate_types
     candidates["economic_change_cost"] = [
         cost * REDESIGN_COST_MULTIPLIER.get(group, 2.0)
         for cost, group in zip(costs, redesign_groups)
     ]
+    meaningful_rows: list[bool] = []
+    diagnosis_scores: list[float] = []
+    correction_residuals: list[float] = []
+    support_scores: list[float] = []
+    comparable_counts: list[int] = []
+    support_notes: list[str] = []
+    for (_, candidate), changes in zip(candidates.iterrows(), changed_lists):
+        changed = [value.strip() for value in changes.split(",") if value.strip()]
+        meaningful = all(
+            abs(float(candidate[name]) - bounds[name][2])
+            + EPS >= float(cfg.engineering_steps_mm.get(name, 1.0))
+            for name in changed
+        )
+        meaningful_rows.append(bool(changed) and meaningful)
+        primary = str(diagnosis.get("primary_control", ""))
+        preferred = int(diagnosis.get("preferred_direction", 0))
+        if primary:
+            primary_delta = (
+                float(candidate[primary]) - bounds[primary][2]
+                if primary in changed else 0.0
+            )
+            match = primary in changed and primary_delta * preferred > 0
+            diagnosis_scores.append(1.0 if match else 0.0)
+            target_delta = max(float(diagnosis.get("target_control_delta_mm", 0.0)), EPS)
+            correction_residuals.append(abs(abs(primary_delta) - target_delta) / target_delta)
+        else:
+            diagnosis_scores.append(0.5)
+            correction_residuals.append(0.0)
+        score, count, note = candidate_domain_support(
+            candidate, changed, reference, cfg
+        )
+        support_scores.append(score)
+        comparable_counts.append(count)
+        support_notes.append(note)
+    candidates["meaningful_change_gate_passed"] = meaningful_rows
+    candidates["diagnosis_match_score"] = diagnosis_scores
+    candidates["target_correction_relative_error"] = correction_residuals
+    candidates["domain_support_score"] = support_scores
+    candidates["comparable_training_rows"] = comparable_counts
+    candidates["domain_support_note"] = support_notes
+    for key, value in diagnosis.items():
+        candidates[key] = value
     perspective_name, internal_weight, surface_weight = perspective_definition(perspective)
     internal_improvement, internal_columns = family_stress_improvement(
         candidates, row, trusted_responses, "internal"
@@ -2182,6 +2623,16 @@ def recommend(
         internal_weight * candidates["physics_prior_internal_effect"]
         + surface_weight * candidates["physics_prior_surface_effect"]
     )
+    candidates["physics_prior_uncertainty_penalty"] = [
+        item["uncertainty_penalty"] for item in prior_rows
+    ]
+    candidates["physics_alignment_hotspot_risk"] = [
+        item["alignment_hotspot_risk"] for item in prior_rows
+    ]
+    candidates["physics_guidance_adjustment"] = (
+        candidates["physics_prior_score"]
+        - candidates["physics_prior_uncertainty_penalty"]
+    )
     candidates["physics_prior_evidence"] = [
         item["evidence"] for item in prior_rows
     ]
@@ -2214,29 +2665,37 @@ def recommend(
         candidates["global_e_mean_surrogate_available"] = False
     candidates["base_global_e_mean"] = base_global_mean
 
-    # Predicted global mean reduction is the primary learned objective.  Pass
-    # probability is retained only as secondary screening evidence.  Regional
-    # and perspective scores guard against hiding a large localized penalty.
-    global_weight = float(getattr(cfg, "recommendation_global_e_mean_weight", 0.70))
+    # Predicted global mean reduction remains the largest learned objective.
+    # Table guidance receives 25% by default: enough to influence weak/tied
+    # candidates, but never enough to turn guidance into a hard rule.
+    global_weight = float(getattr(cfg, "recommendation_global_e_mean_weight", 0.55))
     probability_weight = float(getattr(cfg, "recommendation_probability_weight", 0.05))
     stress_weight = float(getattr(cfg, "recommendation_stress_weight", 0.15))
-    physics_weight = float(getattr(cfg, "recommendation_physics_prior_weight", 0.10))
-    # Bundles trained by the preceding script version serialize the old
-    # probability-first values (0.65/0.35/0.15).  Migrate those values at use
-    # time so an existing trained bundle immediately receives the requested
-    # global-E-mean-first behavior.
-    if probability_weight > 0.20 or global_weight <= probability_weight:
-        global_weight, probability_weight = 0.70, 0.05
-        stress_weight, physics_weight = 0.15, 0.10
+    physics_weight = float(getattr(cfg, "recommendation_physics_prior_weight", 0.25))
+    # Migrate both probability-first legacy bundles and the immediately prior
+    # 70/5/15/10 defaults at use time. Retraining is therefore unnecessary just
+    # to activate the revised recommendation architecture.
+    legacy_default_weights = (
+        np.isclose(global_weight, 0.70)
+        and np.isclose(probability_weight, 0.05)
+        and np.isclose(stress_weight, 0.15)
+        and np.isclose(physics_weight, 0.10)
+    )
+    if probability_weight > 0.20 or global_weight <= probability_weight or legacy_default_weights:
+        global_weight, probability_weight = 0.55, 0.05
+        stress_weight, physics_weight = 0.15, 0.25
     candidates["recommendation_score"] = (
         global_weight
         * np.tanh(candidates["global_e_mean_improvement"].fillna(0.0))
         + probability_weight
-        * np.tanh(5.0 * candidates["probability_improvement"])
+        * np.tanh(5.0 * candidates["probability_improvement"].fillna(0.0))
         + stress_weight
         * np.tanh(candidates["perspective_stress_improvement"])
         + physics_weight
-        * np.tanh(candidates["physics_prior_score"])
+        * np.tanh(candidates["physics_guidance_adjustment"])
+        + 0.20
+        * float(diagnosis.get("deficiency_severity", 0.0))
+        * candidates["diagnosis_match_score"]
         - 0.02 * candidates["economic_change_cost"]
     )
     candidates["meets_probability_target"] = (
@@ -2252,15 +2711,27 @@ def recommend(
     candidates["base_design_confirmed_domain_warning"] = base_domain_reasons
     probability_gain = candidates["probability_improvement"] > 1e-6
     global_mean_gain = candidates["global_e_mean_improvement"].fillna(-np.inf) > 1e-3
+    guard_limit = float(cfg.localized_stress_guard_limit)
     internal_safe = candidates["internal_stress_improvement"].isna() | (
-        candidates["internal_stress_improvement"] >= -0.25
+        candidates["internal_stress_improvement"] >= guard_limit
     )
     surface_safe = candidates["surface_stress_improvement"].isna() | (
-        candidates["surface_stress_improvement"] >= -0.25
+        candidates["surface_stress_improvement"] >= guard_limit
     )
     candidates["localized_stress_guard_passed"] = internal_safe & surface_safe
+    candidates["geometry_constraint_gate_passed"] = True
+    diagnosis_gate = (
+        candidates["diagnosis_match_score"] > 0.5
+        if diagnosis.get("clearance_deficiency_detected", False)
+        else pd.Series(True, index=candidates.index)
+    )
+    candidates["diagnosis_match_gate_passed"] = diagnosis_gate
     candidates["recommendation_qualifies"] = (
-        global_mean_gain & candidates["localized_stress_guard_passed"]
+        global_mean_gain
+        & candidates["meaningful_change_gate_passed"]
+        & candidates["localized_stress_guard_passed"]
+        & candidates["geometry_constraint_gate_passed"]
+        & candidates["diagnosis_match_gate_passed"]
     )
     family_tradeoff = (
         candidates["internal_stress_improvement"].fillna(0.0)
@@ -2282,14 +2753,55 @@ def recommend(
     candidates["physics_model_agreement"] = candidates.apply(
         physics_model_agreement, axis=1
     )
+    outcome_support = surrogate_outcome_support(surrogate, trusted_responses)
+    control_scores = np.where(
+        diagnosis.get("clearance_deficiency_detected", False),
+        0.35 + 0.65 * candidates["diagnosis_match_score"],
+        0.45 + 0.25 * candidates["domain_support_score"],
+    )
+    direction_scores = np.where(
+        candidates["diagnosis_match_score"] > 0.5,
+        0.85,
+        np.where(
+            candidates["physics_model_agreement"].str.contains("agree", case=False),
+            0.70,
+            0.35,
+        ),
+    )
+    correction_closeness = 1.0 / (
+        1.0 + candidates["target_correction_relative_error"].clip(lower=0.0)
+    )
+    magnitude_scores = (
+        0.55 * candidates["domain_support_score"]
+        + 0.45 * correction_closeness
+    )
+    predicted_outcome_scores = (
+        0.70 * outcome_support + 0.30 * candidates["domain_support_score"]
+    )
+    candidates["control_selection_confidence"] = [
+        confidence_label(float(value)) for value in control_scores
+    ]
+    candidates["directional_confidence"] = [
+        confidence_label(float(value)) for value in direction_scores
+    ]
+    candidates["magnitude_confidence"] = [
+        confidence_label(float(value)) for value in magnitude_scores
+    ]
+    candidates["predicted_outcome_confidence"] = [
+        confidence_label(float(value)) for value in predicted_outcome_scores
+    ]
+    candidates["domain_support_confidence"] = [
+        confidence_label(float(value)) for value in candidates["domain_support_score"]
+    ]
     candidates["local_effect_summary"] = candidates.apply(summarize_local_effects, axis=1)
     candidates["recommendation_caveat"] = RECOMMENDATION_CAVEAT
     ranked = candidates.sort_values(
         [
-            "recommendation_qualifies", "redesign_priority",
-            "recommendation_score", "economic_change_cost",
+            "recommendation_qualifies", "diagnosis_match_score", "redesign_priority",
+            "recommendation_score", "target_correction_relative_error",
+            "economic_change_cost",
         ],
-        ascending=[False, True, False, True],
+        ascending=[False, False, True, False, True, True],
     )
     # Tree surrogates often assign identical predictions to many nearby samples.
     # Keep the least costly representative of each equivalent physical action
@@ -2304,18 +2816,36 @@ def recommend(
         ),
         axis=1,
     )
+    plateau_counts = ranked["_effect_signature"].value_counts()
+    ranked["surrogate_plateau_size"] = ranked["_effect_signature"].map(plateau_counts)
+    ranked["surrogate_plateau_detected"] = ranked["surrogate_plateau_size"] > 1
+    ranked.loc[ranked["surrogate_plateau_detected"], "magnitude_confidence"] = "low"
+    ranked = ranked.sort_values(
+        ["target_correction_relative_error", "economic_change_cost"],
+        ascending=[True, True],
+    )
     ranked = ranked.drop_duplicates("_effect_signature", keep="first")
-    qualifying_ranked = ranked[ranked["recommendation_qualifies"]]
-    if not qualifying_ranked.empty:
-        # Reserve the first output slots for the best available member of each
-        # priority family. This prevents several shield samples from hiding a
-        # useful conductor or creepage alternative in a short three-row result.
-        family_leaders = qualifying_ranked.groupby(
-            "redesign_group", sort=False, as_index=False
-        ).head(1)
-        remaining = ranked.drop(index=family_leaders.index)
-        ranked = pd.concat([family_leaders, remaining], axis=0)
-    return ranked.drop(columns="_effect_signature").head(n_results)
+    ranked = ranked.sort_values(
+        [
+            "recommendation_qualifies", "diagnosis_match_score", "redesign_priority",
+            "recommendation_score", "target_correction_relative_error",
+            "economic_change_cost",
+        ],
+        ascending=[False, False, True, False, True, True],
+    )
+    selected = select_diverse_recommendations(ranked, n_results)
+    # Enforce the diversity contract at the final return boundary so future
+    # fallback/ranking edits cannot silently reintroduce three identical types.
+    if not selected.empty:
+        maximum_same_type = int(
+            selected["redesign_candidate_type"].value_counts().max()
+        )
+        if maximum_same_type > 2:
+            raise RuntimeError(
+                "Final recommendation set contains more than two candidates "
+                "of the same geometry type."
+            )
+    return selected.drop(columns="_effect_signature")
 
 
 def prompt_yes_no(question: str, default: bool = False) -> bool:
@@ -2412,23 +2942,41 @@ def print_recommendation_results(result: pd.DataFrame) -> None:
     print("\n=== REDESIGN RECOMMENDATION SUMMARY ===")
     print("Primary objective: reduce predicted global mean E-field.")
     print("Priority: shield first, conductor diameter second, creepage third.")
+    first = result.iloc[0]
+    print(f"Geometry diagnosis: {first.get('primary_diagnosis', 'not available')}.")
+    clearance = float(first.get("clearance_current_mm", np.nan))
+    target_clearance = float(first.get("clearance_target_mm", np.nan))
+    severity = float(first.get("deficiency_severity", 0.0))
+    normalized = float(first.get("normalized_clearance", np.nan))
+    if np.isfinite(clearance) and np.isfinite(target_clearance):
+        ratio_text = f"; normalized ratio {normalized:.3f}" if np.isfinite(normalized) else ""
+        print(
+            f"Clearance diagnostic: {clearance:.3g} mm current; "
+            f"{target_clearance:.3g} mm reference target; severity {severity:.2f}{ratio_text}."
+        )
     if qualifying:
         print("Result: model-supported local redesign options were found.")
-        display = (
-            result[result["recommendation_qualifies"]]
-            .sort_values(["redesign_priority", "recommendation_score"], ascending=[True, False])
-            .groupby("redesign_group", sort=False, as_index=False)
-            .head(1)
-            .head(3)
-        )
     else:
         print("Result: no candidate both lowered predicted global mean E-field and passed the localized-stress guard.")
-        display = result.head(1)
+    display = result.sort_values("candidate_rank").head(RECOMMENDATION_RESULT_COUNT)
     for rank, (_, candidate) in enumerate(display.iterrows(), start=1):
         group = str(candidate.get("redesign_group", "other"))
         label = REDESIGN_DISPLAY_LABEL.get(group, "Diagnostic candidate")
         print(f"\n{rank}. {label}")
+        if not bool(candidate.get("recommendation_qualifies", False)):
+            print("  Status: diagnostic alternative; learned improvement criteria were not met")
         print(f"  Change: {candidate['directional_changes']}")
+        print(
+            "  Confidence: "
+            f"control {candidate.get('control_selection_confidence', 'low')}; "
+            f"direction {candidate.get('directional_confidence', 'low')}; "
+            f"magnitude {candidate.get('magnitude_confidence', 'low')}; "
+            f"predicted result {candidate.get('predicted_outcome_confidence', 'low')}; "
+            f"domain support {candidate.get('domain_support_confidence', 'low')}"
+        )
+        print(
+            f"  Data support: {candidate.get('domain_support_note', 'not available')}"
+        )
         base_mean = float(candidate.get("base_global_e_mean", np.nan))
         predicted_mean = float(candidate.get("predicted_global_e_mean", np.nan))
         percent = float(candidate.get("global_e_mean_percent_change", np.nan))
@@ -2445,11 +2993,30 @@ def print_recommendation_results(result: pd.DataFrame) -> None:
             f"{stress_effect_text(float(candidate['surface_stress_improvement']), 'surface')}"
         )
         print(
-            f"  Risk screen (secondary): pass probability "
-            f"{float(candidate['predicted_pass_probability']):.3f} "
-            f"({float(candidate['probability_improvement']):+.3f}); "
-            f"decision threshold {threshold:.3f}"
+            "  Directional guidance (soft): "
+            f"{candidate.get('physics_prior_evidence', 'no table relationship activated')}"
         )
+        agreement = str(candidate.get("physics_model_agreement", "")).strip()
+        if agreement:
+            print(f"  Learned/prior check: {agreement}")
+        if bool(candidate.get("probability_projection_available", False)):
+            print(
+                f"  Surrogate-projected risk screen (secondary): pass probability "
+                f"{float(candidate['predicted_pass_probability']):.3f} "
+                f"({float(candidate['probability_improvement']):+.3f}); "
+                f"decision threshold {threshold:.3f}"
+            )
+        else:
+            print(
+                "  Surrogate-projected risk screen: unavailable; "
+                f"{candidate.get('probability_projection_note', 'classifier inputs were not updated consistently')}"
+            )
+        if bool(candidate.get("surrogate_plateau_detected", False)):
+            print(
+                "  Plateau note: multiple engineering-grid changes produced an "
+                "equivalent surrogate response; this representative best matches "
+                "the diagnosed correction."
+            )
     print("\nNext step: resimulate the first applicable option in ELECTRO before engineering use.")
     print("Localized stress may still govern failure even when global mean E-field decreases.")
 
@@ -3137,7 +3704,10 @@ def build_parser():
     p.add_argument("--bundle", required=True)
     p.add_argument("--data", help="CSV/Excel design vector; omit to use the selection window")
     p.add_argument("--row-index", type=int, default=0)
-    p.add_argument("--candidates", type=int, default=5000)
+    p.add_argument(
+        "--candidates", type=int, default=5000,
+        help="maximum deterministic engineering-grid candidates to evaluate",
+    )
     p.add_argument("--results", type=int, default=3)
     p.add_argument(
         "--perspective", default="3",
@@ -3148,7 +3718,10 @@ def build_parser():
     p = sub.add_parser("assist", help="interactive pass/fail evaluation and perspective-guided assistance")
     p.add_argument("--bundle", required=True, help="trained electro_model.joblib")
     p.add_argument("--data", help="CSV/Excel design vector; omit to use the selection window")
-    p.add_argument("--candidates", type=int, default=5000)
+    p.add_argument(
+        "--candidates", type=int, default=5000,
+        help="maximum deterministic engineering-grid candidates to evaluate per design",
+    )
     p.add_argument("--results", type=int, default=3)
     p.add_argument("--output-dir", default="electro_assistance_results")
     p.set_defaults(func=assist_command)

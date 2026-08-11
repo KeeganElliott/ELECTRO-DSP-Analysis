@@ -11,6 +11,7 @@ import json
 import os
 import queue
 import re
+import csv
 import subprocess
 import sys
 import threading
@@ -25,7 +26,31 @@ DATA_DIR = APP_DIR / "ELECTRO_Data_Collected"
 STATE_FILE = DATA_DIR / "application_state.json"
 
 AUTOMATION_SCRIPT = "automation_application.py"
-ML_SCRIPT = "electro_assistive_predictive_model.py"
+
+
+def resolve_ml_script() -> str:
+    """Resolve the engine paired with this GUI without launching a stale copy."""
+    unversioned = APP_DIR / "electro_assistive_predictive_model.py"
+    versioned = sorted(
+        (
+            path for path in APP_DIR.glob("electro_assistive_predictive_model*.py")
+            if path.name != unversioned.name
+        ),
+        key=lambda path: (path.stat().st_mtime_ns, path.name),
+        reverse=True,
+    )
+    # A versioned GUI is normally an attached/downloaded pair. Prefer its
+    # versioned engine so an older unversioned copy cannot be run silently.
+    if Path(__file__).name != "main.py" and versioned:
+        return versioned[0].name
+    if unversioned.is_file():
+        return unversioned.name
+    if versioned:
+        return versioned[0].name
+    return unversioned.name
+
+
+ML_SCRIPT = resolve_ml_script()
 
 FOLD_TYPE_OPTIONS = {
     "Balanced parent-family holdout (recommended)": "balanced",
@@ -37,6 +62,17 @@ FEATURE_IMPORTANCE_OPTIONS = {
     "Machine learning": "machine-learning",
     "Customized feature importance": "customized-feature-importance",
 }
+
+DESIGN_COLUMN_CANDIDATES = (
+    "design",
+    "design_id",
+    "design_name",
+    "sample",
+    "sample_id",
+    "record_id",
+    "name",
+    "parent_design_id",
+)
 
 AUTOMATION_ACTIONS = [
     ("1", "New design"),
@@ -80,8 +116,15 @@ class WorkflowGUI(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("ELECTRO Automation & Machine Learning")
-        self.geometry("1240x820")
-        self.minsize(980, 680)
+        # Size the initial window to the available display instead of assuming a
+        # desktop monitor.  The smaller minimum height keeps the console input
+        # row accessible on laptop displays.
+        screen_width = self.winfo_screenwidth()
+        screen_height = self.winfo_screenheight()
+        window_width = max(900, min(1240, screen_width - 80))
+        window_height = max(560, min(820, screen_height - 120))
+        self.geometry(f"{window_width}x{window_height}")
+        self.minsize(900, 560)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.process: subprocess.Popen[str] | None = None
@@ -90,6 +133,8 @@ class WorkflowGUI(tk.Tk):
         self.pending_automation_choice: str | None = None
         self.prompt_tail = ""
         self.running_script: Path | None = None
+        self.console_collapsed = False
+        self.console_previous_sash: int | None = None
 
         self.status_var = tk.StringVar(value="Ready")
         self.command_var = tk.StringVar(value="No workflow is running")
@@ -135,8 +180,21 @@ class WorkflowGUI(tk.Tk):
         ).pack(anchor="w", pady=(2, 0))
         ttk.Label(header, textvariable=self.active_design_var).pack(anchor="e")
 
-        notebook = ttk.Notebook(outer)
-        notebook.pack(fill="both", expand=True)
+        # A vertical paned window lets the user drag the divider to give either
+        # the controls or the interactive console more room.  The console has
+        # a compact header that remains available even when its body is hidden.
+        self.workspace_pane = tk.PanedWindow(
+            outer,
+            orient=tk.VERTICAL,
+            borderwidth=0,
+            relief=tk.FLAT,
+            sashwidth=8,
+            sashrelief=tk.RAISED,
+            opaqueresize=True,
+        )
+        self.workspace_pane.pack(fill="both", expand=True)
+
+        notebook = ttk.Notebook(self.workspace_pane)
 
         workflow_tab = ttk.Frame(notebook, padding=10)
         ml_tab = ttk.Frame(notebook, padding=10)
@@ -152,7 +210,25 @@ class WorkflowGUI(tk.Tk):
         self._build_utilities_tab(utilities_tab)
         self._build_settings_tab(settings_tab)
 
-        self._build_console(outer)
+        console_container = ttk.Frame(self.workspace_pane)
+        self._build_console(console_container)
+
+        self.workspace_pane.add(notebook, minsize=260, stretch="always")
+        # Keep only the compact console header as the lower pane's hard minimum.
+        # This allows substantially more room for the Machine Learning tab on
+        # short laptop displays while retaining an obvious way to restore the
+        # console.
+        self.workspace_pane.add(console_container, minsize=36, stretch="always")
+        self.after_idle(self._set_initial_pane_position)
+
+    def _set_initial_pane_position(self) -> None:
+        """Give the controls and console useful initial space on any display."""
+        self.update_idletasks()
+        pane_height = self.workspace_pane.winfo_height()
+        if pane_height > 1:
+            # Start with roughly 68% for controls and 32% for the console.  The
+            # divider remains draggable and the console can also be collapsed.
+            self.workspace_pane.sash_place(0, 0, int(pane_height * 0.68))
 
     def _build_workflow_tab(self, parent: ttk.Frame) -> None:
         top = ttk.Frame(parent)
@@ -208,6 +284,8 @@ class WorkflowGUI(tk.Tk):
         self.ml_bundle_var = tk.StringVar()
         self.ml_output_var = tk.StringVar(value=str(APP_DIR / "electro_results"))
         self.ml_config_var = tk.StringVar()
+        self.ml_active_design_var = tk.StringVar()
+        self.ml_design_rows: dict[str, int] = {}
         self.ml_field_var = tk.StringVar(value="e-only")
         self.ml_fold_type_var = tk.StringVar(
             value="Balanced parent-family holdout (recommended)"
@@ -216,15 +294,14 @@ class WorkflowGUI(tk.Tk):
         self.ml_perspective_var = tk.StringVar(value="3")
         self.ml_row_var = tk.StringVar(value="0")
         self.ml_candidates_var = tk.StringVar(value="5000")
+        # The engine now evaluates a deterministic engineering grid.  This is a
+        # maximum evaluation budget rather than a request for random samples.
         self.ml_results_var = tk.StringVar(value="3")
 
         row = 0
         row = self._path_row(
             parent, row, "Input vector", self.ml_data_var,
-            lambda: self._choose_file(
-                self.ml_data_var,
-                [("Data files", "*.csv *.xlsx *.xls"), ("All files", "*.*")],
-            ),
+            self._choose_ml_data_file,
         )
         row = self._path_row(
             parent, row, "Model bundle", self.ml_bundle_var,
@@ -244,6 +321,26 @@ class WorkflowGUI(tk.Tk):
                 [("JSON config", "*.json"), ("All files", "*.*")],
             ),
         )
+
+        ttk.Label(parent, text="Active design").grid(
+            row=row, column=0, sticky="w", padx=(0, 8), pady=4
+        )
+        self.ml_active_design_combo = ttk.Combobox(
+            parent,
+            textvariable=self.ml_active_design_var,
+            values=(),
+            state="readonly",
+        )
+        self.ml_active_design_combo.grid(row=row, column=1, sticky="ew", pady=4)
+        self.ml_active_design_combo.bind(
+            "<<ComboboxSelected>>", self._on_ml_design_selected
+        )
+        ttk.Button(
+            parent,
+            text="Load designs",
+            command=self._refresh_ml_designs,
+        ).grid(row=row, column=2, padx=(8, 0), pady=4)
+        row += 1
 
         options = ttk.LabelFrame(
             parent,
@@ -271,16 +368,24 @@ class WorkflowGUI(tk.Tk):
             state="readonly",
             width=5,
         ).grid(row=0, column=3, sticky="w", padx=(6, 18))
-        ttk.Label(options, text="Row index").grid(row=0, column=4, sticky="w")
-        ttk.Entry(options, textvariable=self.ml_row_var, width=8).grid(
+        ttk.Label(options, text="Selected row").grid(row=0, column=4, sticky="w")
+        ttk.Entry(
+            options,
+            textvariable=self.ml_row_var,
+            width=8,
+            state="readonly",
+        ).grid(
             row=0, column=5, sticky="w", padx=(6, 18)
         )
-        ttk.Label(options, text="Candidates").grid(row=0, column=6, sticky="w")
+        ttk.Label(options, text="Candidate budget").grid(row=0, column=6, sticky="w")
         ttk.Entry(options, textvariable=self.ml_candidates_var, width=9).grid(
             row=0, column=7, sticky="w", padx=(6, 18)
         )
-        ttk.Label(options, text="Results").grid(row=0, column=8, sticky="w")
-        ttk.Entry(options, textvariable=self.ml_results_var, width=7).grid(
+        ttk.Label(options, text="Recommendation results").grid(row=0, column=8, sticky="w")
+        ttk.Entry(
+            options, textvariable=self.ml_results_var, width=7,
+            state="readonly",
+        ).grid(
             row=0, column=9, sticky="w", padx=(6, 0)
         )
         ttk.Label(options, text="Training fold type").grid(
@@ -371,6 +476,13 @@ class WorkflowGUI(tk.Tk):
                 "3 = loose/equal weighting. Balanced parent-family holdout is the "
                 "primary fold type for real engineering assistance because it evaluates "
                 "generalization without mixing related designs across training and validation. "
+                "Redesign ranking combines learned predictions with soft, nonlinear-aware "
+                "directional guidance. It diagnoses radial clearance first, evaluates "
+                "manufacturable geometry steps and limited two-control shield changes, "
+                "applies localized-stress and feasibility gates, and reports separate "
+                "direction, magnitude, outcome, and domain-support confidence. "
+                "Every option still requires ELECTRO validation. "
+                "Active design selects the input-vector row used for redesign. "
                 "Training creates a timestamped run folder."
             ),
             wraplength=1050,
@@ -441,13 +553,34 @@ class WorkflowGUI(tk.Tk):
         ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
     def _build_console(self, parent: ttk.Frame) -> None:
-        console_frame = ttk.LabelFrame(
-            parent,
+        console_header = ttk.Frame(parent)
+        console_header.pack(fill="x", pady=(0, 3))
+        ttk.Label(
+            console_header,
             text="Interactive workflow console",
+            style="Section.TLabelframe.Label",
+        ).pack(side="left")
+        ttk.Label(
+            console_header,
+            textvariable=self.status_var,
+        ).pack(side="left", padx=(12, 0))
+        self.console_toggle_button = ttk.Button(
+            console_header,
+            text="Collapse console",
+            command=self.toggle_console,
+        )
+        self.console_toggle_button.pack(side="right")
+
+        self.console_body = ttk.Frame(parent)
+        self.console_body.pack(fill="both", expand=True)
+
+        console_frame = ttk.LabelFrame(
+            self.console_body,
+            text="Workflow output and responses",
             style="Section.TLabelframe",
             padding=8,
         )
-        console_frame.pack(fill="both", expand=True, pady=(10, 0))
+        console_frame.pack(fill="both", expand=True)
 
         toolbar = ttk.Frame(console_frame)
         toolbar.pack(fill="x", pady=(0, 6))
@@ -465,7 +598,7 @@ class WorkflowGUI(tk.Tk):
 
         self.console = ScrolledText(
             console_frame,
-            height=13,
+            height=8,
             wrap="word",
             font=("Consolas", 9),
             background="#111827",
@@ -487,9 +620,46 @@ class WorkflowGUI(tk.Tk):
             command=self.send_console_input,
         ).pack(side="left", padx=(6, 0))
 
-        status = ttk.Frame(parent)
+        status = ttk.Frame(self.console_body)
         status.pack(fill="x", pady=(4, 0))
-        ttk.Label(status, textvariable=self.status_var).pack(side="left")
+        ttk.Label(
+            status,
+            text="Drag the divider above to resize, or collapse the console for more workspace",
+        ).pack(side="right")
+
+    def toggle_console(self) -> None:
+        """Collapse the console body or restore its previous vertical size."""
+        self.update_idletasks()
+        pane_height = self.workspace_pane.winfo_height()
+        if pane_height <= 1:
+            return
+
+        if self.console_collapsed:
+            self.console_body.pack(fill="both", expand=True)
+            self.console_collapsed = False
+            self.console_toggle_button.configure(text="Collapse console")
+            self.update_idletasks()
+
+            # Restore the user's last divider position when possible.  If it is
+            # unavailable, provide a compact but usable console region.
+            restore_position = self.console_previous_sash
+            if restore_position is None:
+                restore_position = int(pane_height * 0.68)
+            restore_position = max(260, min(restore_position, pane_height - 150))
+            self.workspace_pane.sash_place(0, 0, restore_position)
+            self.console_input.focus_set()
+        else:
+            try:
+                self.console_previous_sash = int(self.workspace_pane.sash_coord(0)[1])
+            except (tk.TclError, IndexError):
+                self.console_previous_sash = int(pane_height * 0.68)
+
+            self.console_body.pack_forget()
+            self.console_collapsed = True
+            self.console_toggle_button.configure(text="Expand console")
+            self.update_idletasks()
+            # Leave only the compact header visible at the bottom.
+            self.workspace_pane.sash_place(0, 0, pane_height - 36)
 
     def _path_row(
         self,
@@ -522,6 +692,105 @@ class WorkflowGUI(tk.Tk):
         )
         if selected:
             variable.set(selected)
+
+    def _choose_ml_data_file(self) -> None:
+        """Choose an ML input vector and immediately populate its designs."""
+        self._choose_file(
+            self.ml_data_var,
+            [("Data files", "*.csv *.xlsx *.xls"), ("All files", "*.*")],
+        )
+        if self.ml_data_var.get().strip():
+            self._refresh_ml_designs()
+
+    @staticmethod
+    def _design_column(columns: list[str]) -> str | None:
+        """Return the most useful human-readable design identifier column."""
+        normalized = {str(column).strip().lower(): str(column) for column in columns}
+        for candidate in DESIGN_COLUMN_CANDIDATES:
+            if candidate in normalized:
+                return normalized[candidate]
+        return None
+
+    def _read_ml_design_values(self, path: Path) -> tuple[list[str], str | None]:
+        """Read design labels without imposing a new dependency on CSV workflows."""
+        if path.suffix.lower() == ".csv":
+            with path.open("r", encoding="utf-8-sig", newline="") as handle:
+                reader = csv.DictReader(handle)
+                columns = [str(column) for column in (reader.fieldnames or [])]
+                design_column = self._design_column(columns)
+                if design_column is None:
+                    return ["" for _row in reader], None
+                return [str(row.get(design_column, "")).strip() for row in reader], design_column
+
+        if path.suffix.lower() in {".xlsx", ".xls"}:
+            try:
+                import pandas as pd
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Loading designs from Excel requires pandas. Select a CSV input "
+                    "vector or install the ML workflow dependencies."
+                ) from exc
+            frame = pd.read_excel(path)
+            columns = [str(column) for column in frame.columns]
+            design_column = self._design_column(columns)
+            if design_column is None:
+                return ["" for _index in range(len(frame))], None
+            return frame[design_column].fillna("").astype(str).str.strip().tolist(), design_column
+
+        raise ValueError("The input vector must be a CSV, XLSX, or XLS file.")
+
+    def _refresh_ml_designs(self) -> None:
+        """Populate the active-design selector and preserve a valid selection."""
+        try:
+            data_text = self._require_entry_path(self.ml_data_var, "an input vector")
+            path = Path(data_text)
+            design_values, design_column = self._read_ml_design_values(path)
+            if not design_values:
+                raise ValueError("The selected input vector contains no data rows.")
+
+            labels: list[str] = []
+            mapping: dict[str, int] = {}
+            for row_index, design_value in enumerate(design_values):
+                design = design_value or "Unnamed design"
+                label = f"{design}  [row {row_index}]"
+                labels.append(label)
+                mapping[label] = row_index
+
+            previous_row = None
+            try:
+                previous_row = int(self.ml_row_var.get())
+            except ValueError:
+                pass
+
+            self.ml_design_rows = mapping
+            self.ml_active_design_combo.configure(values=labels)
+            selected = next(
+                (label for label, index in mapping.items() if index == previous_row),
+                labels[0],
+            )
+            self.ml_active_design_var.set(selected)
+            self.ml_row_var.set(str(mapping[selected]))
+
+            if design_column is None:
+                messagebox.showwarning(
+                    "Design column not found",
+                    "No recognized design-name column was found. The selector is using "
+                    "row labels only. Rename the identifier column to 'design' or "
+                    "'design_id' for human-readable choices.",
+                    parent=self,
+                )
+        except Exception as exc:
+            self.ml_design_rows.clear()
+            self.ml_active_design_combo.configure(values=())
+            self.ml_active_design_var.set("")
+            messagebox.showerror("Cannot load active designs", str(exc), parent=self)
+
+    def _on_ml_design_selected(self, _event=None) -> None:
+        """Synchronize the selected design with the engine's zero-based row index."""
+        label = self.ml_active_design_var.get()
+        row_index = self.ml_design_rows.get(label)
+        if row_index is not None:
+            self.ml_row_var.set(str(row_index))
 
     def _choose_directory(self, variable: tk.StringVar) -> None:
         initial = variable.get().strip() or str(APP_DIR)
