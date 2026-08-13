@@ -1,0 +1,23 @@
+# Numerical computing and data processing
+numpy
+pandas
+scipy
+matplotlib
+PyWavelets
+
+# Spreadsheet input and output
+openpyxl
+XlsxWriter
+
+# Windows COM automation for ELECTRO and SolidWorks
+pywin32; platform_system == "Windows"
+
+# PDF extraction and optional OCR support
+pdfplumber
+PyMuPDF
+Pillow
+pytesseract
+
+# Machine learning
+scikit-learn
+joblib

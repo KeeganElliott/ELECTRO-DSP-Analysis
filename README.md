@@ -1,300 +1,184 @@
 # ELECTRO-AIM: Automation & Intelligent Modeling
 
-An integrated automation application for high-voltage bushing design, simulation, digital signal processing (DSP), feature extraction, and assistive/predictive machine learning using Integrated Engineering Software's **ELECTRO**.
+ELECTRO-AIM is a Windows-based engineering application for high-voltage bushing design, simulation automation, digital signal processing (DSP), feature extraction, and assistive/predictive machine learning. It integrates Python workflows with Integrated Engineering Software's **ELECTRO** and, where applicable, **SolidWorks**.
 
-The project automates much of the engineering workflow required to analyze high-voltage bushings, collect geometric and simulation data, generate machine-learning-ready datasets, and develop predictive models capable of evaluating future bushing designs.
+The project reduces repetitive engineering work while producing standardized, machine-learning-ready datasets for evaluating simulation outcomes and supporting future bushing design decisions.
 
----
+## Major capabilities
 
-## Overview
+### Geometry automation
 
-This repository combines:
+- Extracts conductor, shield, and shell dimensions.
+- Reads geometry from SolidWorks components.
+- Extracts segment-based geometry from ELECTRO models.
 
-- ELECTRO simulation automation
-- Geometry extraction
-- DSP-based feature extraction
-- Dataset generation
-- Machine learning
-- Design recommendation support
+### ELECTRO automation
 
-The objective is to reduce manual engineering effort while producing standardized datasets that can be used to train predictive models capable of estimating simulation outcomes and assisting future bushing design optimization.
+- Assigns materials and voltage definitions.
+- Configures supported static and transient-analysis settings.
+- Runs supported solver operations.
+- Extracts simulation results and metadata.
 
----
+### PDF information extraction
 
-# Major Capabilities
+- Extracts creepage distance, rated voltage, and Basic Impulse Level (BIL) from engineering drawings.
+- Produces highlighted PDFs for user confirmation.
+- Supports optional OCR fallback through Tesseract.
 
-## Geometry Automation
+### Digital signal processing
 
-- Automatic extraction of bushing geometry
-- Conductor dimensions
-- Shield dimensions
-- Shell dimensions
-- SolidWorks feature extraction
-- Segment-based ELECTRO geometry extraction
+- Computes FFT and wavelet features from electric-field distributions.
+- Measures peaks, spectral energy, spatial-frequency content, and spatial-domain statistics.
 
----
+### Dataset generation and machine learning
 
-## ELECTRO Automation
+- Combines geometry, electrical, DSP, and simulation features into model-ready datasets.
+- Supports Elastic-Net Logistic Regression, constrained gradient-boosted trees, an experimental constrained deep forest, regression surrogates, and counterfactual design recommendations.
 
-Automates many repetitive simulation tasks including
+## Repository structure
 
-- Material assignment
-- Boundary condition setup
-- Voltage assignment
-- Static analysis execution
-- Transient analysis setup
-- Result extraction
-- Simulation metadata collection
-
----
-
-## PDF Information Extraction
-
-Automatic extraction of engineering specifications from drawing packages.
-
-Examples include
-
-- Creepage distance
-- Rated voltage
-- Basic Impulse Level (BIL)
-
----
-
-## Digital Signal Processing
-
-Extracts quantitative descriptors from simulated electric-field distributions.
-
-Current techniques include
-
-- FFT analysis
-- Wavelet analysis
-- Peak detection
-- Spectral energy measurements
-- Frequency-domain descriptors
-- Spatial-domain statistics
-
----
-
-## Dataset Generation
-
-Automatically produces machine-learning-ready datasets.
-
-Collected features include
-
-- Geometry
-- Material properties
-- Voltage information
-- Creepage distance
-- Electric field statistics
-- DSP features
-- Simulation metadata
-- Pass / Fail labels
-
----
-
-## Machine Learning
-
-The repository includes the framework for an assistive and predictive machine-learning system.
-
-Current architecture
-
-- Elastic-Net Logistic Regression
-- Constrained Gradient Boosted Trees
-- Constrained Deep Forest
-- Regression surrogate models
-- Counterfactual recommendation engine
-
-Future work includes
-
-- Bayesian optimization
-- Genetic optimization
-- Active learning
-- Automated design recommendation
-
----
-
-# Repository Structure
-
+```text
+ELECTRO-AIM/
+├── requirements.txt
+├── README.md
+└── Application/
+    ├── main.py
+    ├── automation_application.py
+    ├── electro_automation.py
+    ├── electro_geometry.py
+    ├── solidworks_geometry.py
+    ├── tier1.py
+    ├── fft_analysis.py
+    ├── wavelet_analysis.py
+    ├── pdf.py
+    ├── electro_assistive_predictive_model.py
+    ├── current_electro_model_config.json
+    ├── electro_model_config_customized_feature_importance.json
+    ├── INSTALL.bat
+    ├── RUN.bat
+    └── README.txt
 ```
 
-Application/
+## System requirements
 
+- **Windows 10 or 11.** ELECTRO and SolidWorks automation relies on Windows COM support.
+- **Python 3.10 or newer.** A 64-bit installation is recommended for compatibility with modern ELECTRO and SolidWorks installations. The standard Windows Python installer includes Tkinter, which the graphical application uses.
+- **Git**, if cloning the repository instead of downloading its ZIP archive.
+- A licensed installation of **ELECTRO** for ELECTRO automation and simulation workflows.
+- A licensed installation of **SolidWorks** only when using SolidWorks geometry extraction.
+- **Tesseract OCR** is optional and is needed only for OCR-based PDF extraction when embedded PDF text is unavailable.
 
+ELECTRO, SolidWorks, and Tesseract are external applications and are not installed by `pip`.
 
-├── automation\_application.py
+## Installation
 
-├── electro\_automation.py
+### Recommended: isolated virtual environment
 
-├── electro\_geometry.py
+1. Clone the repository and enter its root directory:
 
-├── solidworks\_geometry.py
+   ```powershell
+   git clone https://github.com/KeeganElliott/ELECTRO-AIM.git
+   cd ELECTRO-AIM
+   ```
 
-├── tier1.py
+   Alternatively, download the repository as a ZIP from GitHub, extract it to a short path, and open PowerShell in the extracted folder.
 
-├── fft\_analysis.py
+2. Create a virtual environment:
 
-├── wavelet\_analysis.py
+   ```powershell
+   py -m venv .venv
+   ```
 
-├── pdf.py
+3. Activate the environment:
 
-├── electro\_assistive\_predictive\_model.py
+   ```powershell
+   .\.venv\Scripts\Activate.ps1
+   ```
 
-├── INSTALL.bat
+   If you use Command Prompt instead of PowerShell, run:
 
-├── RUN.bat
+   ```bat
+   .venv\Scripts\activate.bat
+   ```
 
-└── README.txt
+4. Upgrade `pip` and install the Python dependencies:
 
+   ```powershell
+   python -m pip install --upgrade pip
+   python -m pip install -r requirements.txt
+   ```
+
+### Alternative: included Windows batch installer
+
+From File Explorer, open the `Application` folder and double-click `INSTALL.bat`. This installs the required Python packages for the Python interpreter selected by the Windows `py` launcher. Use the virtual-environment procedure above when you want the project dependencies isolated from other Python projects.
+
+## Optional Tesseract OCR setup
+
+PDF text extraction works without Tesseract when the PDF contains readable embedded text. For scanned drawings or OCR fallback:
+
+1. Install Tesseract OCR for Windows.
+2. Add the folder containing `tesseract.exe` to the Windows `PATH`, or set `TESSERACT_EXE` near the top of `Application/pdf.py` to its full path.
+3. Restart the application after changing `PATH`.
+
+## Starting the application
+
+### From the virtual environment
+
+From the repository root, activate the environment if it is not already active and run:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python .\Application\main.py
 ```
 
----
+The graphical launcher should open. Keep all files in the `Application` directory together because the launcher calls the companion scripts by filename.
 
-# Installation
+### With the included batch launcher
 
-Clone the repository
+After running `Application\INSTALL.bat`, double-click `Application\RUN.bat`. A console window remains open so startup errors and script output are visible.
 
-```bash
+## Before using ELECTRO or SolidWorks automation
 
-git clone https://github.com/KeeganElliott/ELECTRO-Automation-and-ML-Model.git
+1. Confirm that ELECTRO and/or SolidWorks is installed and opens normally on the computer.
+2. Open the applicable ELECTRO model or SolidWorks assembly before running a workflow that connects to it.
+3. Use the expected object, material, voltage, and source names for the selected workflow. The automation scripts include project defaults, but those names must match the active engineering model.
+4. Store the repository at a short Windows path when practical to reduce path-length problems with generated design data and exported results.
 
+The application stores generated and imported artifacts under:
+
+```text
+Application\ELECTRO_Data_Collected\<design_id>\
 ```
 
-Create a virtual environment
+## Typical workflow
 
-```bash
+1. Create or select a design profile.
+2. Extract geometry from SolidWorks or ELECTRO.
+3. Extract drawing information such as creepage distance and voltage ratings.
+4. Configure and run the supported ELECTRO automation workflow.
+5. Import or extract simulation results.
+6. Compute FFT, wavelet, and summary features.
+7. Rebuild the machine-learning input vectors.
+8. Train, evaluate, predict, or generate design recommendations.
 
-python -m venv .venv
+## Troubleshooting
 
-```
+- **`ModuleNotFoundError`:** Activate `.venv`, then rerun `python -m pip install -r requirements.txt`.
+- **`py` is not recognized:** Reinstall Python from python.org and enable the Python launcher, or use `python` in place of `py`.
+- **PowerShell blocks activation:** Use Command Prompt with `.venv\Scripts\activate.bat`, or run the virtual environment's interpreter directly: `.\.venv\Scripts\python.exe .\Application\main.py`.
+- **ELECTRO or SolidWorks COM connection fails:** Confirm the application is installed, licensed, open, and compatible with the Python/Windows architecture in use.
+- **OCR is unavailable:** Confirm `pytesseract` is installed and that `tesseract.exe` is on `PATH` or configured through `TESSERACT_EXE` in `Application/pdf.py`.
+- **A companion script cannot be found:** Keep the Python scripts together in the `Application` folder and start the application using `main.py` or `RUN.bat`.
 
-Activate
+## Project goals
 
-Windows
+The long-term goal is to build an engineering assistant capable of:
 
-```bash
+- Predicting simulation outcomes.
+- Explaining predicted failures.
+- Recommending design improvements.
+- Reducing the number of expensive simulations required during high-voltage bushing development.
 
-.venv\\Scripts\\activate
+## Current development status
 
-```
-
-Install requirements
-
-```bash
-
-pip install -r requirements.txt
-
-```
-
----
-
-# Workflow
-
-Typical workflow
-
-```
-
-SolidWorks or ELECTRO Geometry
-
-       │
-
-       ▼
-
-Geometry Extraction
-
-       │
-
-       ▼
-
-ELECTRO Automation
-
-       │
-
-       ▼
-
-Simulation
-
-       │
-
-       ▼
-
-Result Extraction
-
-       │
-
-       ▼
-
-FFT / Wavelet Processing
-
-       │
-
-       ▼
-
-Feature Engineering
-
-       │
-
-       ▼
-
-Dataset Generation
-
-       │
-
-       ▼
-
-Machine Learning
-
-       │
-
-       ▼
-
-Predictive Design Assistance
-
-```
-
----
-
-# Project Goals
-
-The long-term goal is to build an engineering assistant capable of
-
-- Predicting simulation outcomes
-- Explaining predicted failures
-- Recommending design improvements
-- Reducing the number of expensive simulations required during high-voltage bushing development
-
----
-
-# Technologies
-
-- Python
-- Integrated Engineering Software ELECTRO
-- SolidWorks
-- NumPy
-- SciPy
-- Pandas
-- Matplotlib
-- PyWavelets
-- OpenPyXL
-- OpenCV
-- Scikit-Learn
-
----
-
-# Current Development Status
-
-Current focus
-
-- Data collection
-- Feature engineering
-- Model training
-- Validation
-- Assistive recommendation system
-
-Future work
-
-- Larger training datasets
-- Improved recommendation engine
-- Deep-learning experimentation
-- Architecture finalization
-
----
+Current work focuses on data collection, feature engineering, model training and validation, and the assistive recommendation system. Planned work includes larger training datasets, recommendation-engine improvements, deep-learning experiments, and final model-architecture selection.
