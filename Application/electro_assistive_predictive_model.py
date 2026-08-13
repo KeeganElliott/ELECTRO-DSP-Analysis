@@ -3579,6 +3579,14 @@ def predict_command(args):
     missing = [c for c in features if c not in df]
     for col in missing:
         df[col] = np.nan
+    if args.row_index is not None:
+        if args.row_index < 0 or args.row_index >= len(df):
+            raise IndexError(
+                f"row-index {args.row_index} is outside 0..{len(df)-1}"
+            )
+        # Retain a DataFrame (rather than a Series) so the preprocessing and
+        # result-export paths are identical for one-row and batch prediction.
+        df = df.iloc[[args.row_index]].copy()
     model, threshold, model_name = prediction_components_for_perspective(
         bundle, args.perspective
     )
@@ -3586,8 +3594,12 @@ def predict_command(args):
     result = df.copy()
     result["predicted_pass_probability"] = probability
     result["predicted_pass_fail"] = (probability >= threshold).astype(int)
+    result["predicted_pass_fail_label"] = np.where(
+        probability >= threshold, "PASS", "FAIL"
+    )
     result["model_name"] = model_name
-    result["examination_perspective"] = perspective_definition(args.perspective)[0]
+    perspective_name = perspective_definition(args.perspective)[0]
+    result["examination_perspective"] = perspective_name
     result["decision_threshold"] = threshold
     domain_reasons = outside_domain_reasons(df, bundle.get("confirmed_training_domain", {}))
     result["confirmed_domain_warning"] = domain_reasons
@@ -3599,8 +3611,33 @@ def predict_command(args):
         )
     output = Path(args.output or "electro_predictions.csv")
     result.to_csv(output, index=False)
-    print(result[["predicted_pass_probability", "predicted_pass_fail",
-                  "outside_confirmed_training_domain"]].to_string(index=False))
+    if args.row_index is not None:
+        pass_probability = float(probability[0])
+        prediction = "PASS" if pass_probability >= threshold else "FAIL"
+        selected_label = args.design_label or design_label(
+            result.iloc[0], args.row_index
+        )
+        print(f"\nSelected design: {selected_label} (row {args.row_index})")
+        print(f"Examination mode: {perspective_name}")
+        print(f"Scenario model: {model_name}")
+        print(f"Decision boundary threshold: {threshold:.3f}")
+        print(
+            f"Screening result: more likely to {prediction} "
+            f"(pass probability {pass_probability:.3f}; "
+            f"threshold {threshold:.3f})"
+        )
+        print(
+            "Interpretation warning: this is a learned, perspective-conditioned "
+            "screening result—not a physical ground truth or test certification."
+        )
+        warning_text = str(result.iloc[0]["confirmed_domain_warning"]).strip()
+        if warning_text:
+            print(f"Operating-domain warning: {warning_text}")
+    else:
+        print(result[[
+            "predicted_pass_probability", "predicted_pass_fail_label",
+            "decision_threshold", "outside_confirmed_training_domain",
+        ]].to_string(index=False))
     print(f"Saved {output.resolve()}")
 
 
@@ -3694,6 +3731,16 @@ def build_parser():
     p = sub.add_parser("predict", help="predict pass/fail probability")
     p.add_argument("--bundle", required=True, help="trained electro_model.joblib")
     p.add_argument("--data", help="CSV/Excel input vector; omit to use the selection window")
+    p.add_argument(
+        "--row-index", type=int,
+        help=(
+            "zero-based input-vector row to predict; omit to predict every row"
+        ),
+    )
+    p.add_argument(
+        "--design-label",
+        help="optional display label for a selected single-row prediction",
+    )
     p.add_argument("--output")
     p.add_argument(
         "--perspective", choices=("1", "2", "3"), default="3",
