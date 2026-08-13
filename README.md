@@ -4,38 +4,47 @@ ELECTRO-AIM is a Windows-based engineering application for high-voltage bushing 
 
 The project reduces repetitive engineering work while producing standardized, machine-learning-ready datasets for evaluating simulation outcomes and supporting future bushing design decisions.
 
-## Major capabilities
+## Major Capabilities
 
-### Geometry automation
+### Geometry Automation
 
 - Extracts conductor, shield, and shell dimensions.
 - Reads geometry from SolidWorks components.
 - Extracts segment-based geometry from ELECTRO models.
 
-### ELECTRO automation
+### ELECTRO Automation
 
 - Assigns materials and voltage definitions.
 - Configures supported static and transient-analysis settings.
 - Runs supported solver operations.
 - Extracts simulation results and metadata.
 
-### PDF information extraction
+### PDF Information Extraction
 
 - Extracts creepage distance, rated voltage, and Basic Impulse Level (BIL) from engineering drawings.
 - Produces highlighted PDFs for user confirmation.
 - Supports optional OCR fallback through Tesseract.
 
-### Digital signal processing
+### Digital Signal Processing
 
 - Computes FFT and wavelet features from electric-field distributions.
 - Measures peaks, spectral energy, spatial-frequency content, and spatial-domain statistics.
 
-### Dataset generation and machine learning
+### Dataset Generation and Machine Learning
 
 - Combines geometry, electrical, DSP, and simulation features into model-ready datasets.
-- Supports Elastic-Net Logistic Regression, constrained gradient-boosted trees, an experimental constrained deep forest, regression surrogates, and counterfactual design recommendations.
+- Classifies designs as predicted pass or fail and reports the associated probability.
+- Supports Elastic-Net Logistic Regression, constrained gradient-boosted trees, and an experimental constrained deep forest.
+- Uses grouped validation to evaluate generalization across design families.
+- Uses regression surrogates and counterfactual search to propose and rank practical geometry changes that may improve a design's predicted outcome.
 
-## Repository structure
+### Classification and Design Recommendations
+
+The classification workflow evaluates designs from an internal-stress perspective, a surface-stress perspective, or a loose/equally weighted perspective. In addition to the predicted class, the application reports pass probability and model-evaluation outputs so the result can be interpreted rather than treated as an unexplained decision.
+
+For designs requiring improvement, the recommendation workflow explores controlled changes to actionable geometry, including shield adjustments, conductor diameter, and creepage-related variables. Candidates are screened using learned surrogate responses and engineering constraints, then ranked for review. Recommendations are assistive rather than final engineering decisions and should be confirmed with a new ELECTRO simulation.
+
+## Repository Structure
 
 ```text
 ELECTRO-AIM/
@@ -59,7 +68,7 @@ ELECTRO-AIM/
     └── README.txt
 ```
 
-## System requirements
+## System Requirements
 
 - **Windows 10 or 11.** ELECTRO and SolidWorks automation relies on Windows COM support.
 - **Python 3.10 or newer.** A 64-bit installation is recommended for compatibility with modern ELECTRO and SolidWorks installations. The standard Windows Python installer includes Tkinter, which the graphical application uses.
@@ -72,47 +81,49 @@ ELECTRO, SolidWorks, and Tesseract are external applications and are not install
 
 ## Installation
 
-### Recommended: isolated virtual environment
+### Recommended: Isolated Virtual Environment
 
 1. Clone the repository and enter its root directory:
 
-   ```powershell
-   git clone https://github.com/KeeganElliott/ELECTRO-AIM.git
-   cd ELECTRO-AIM
-   ```
+```powershell
+git clone https://github.com/KeeganElliott/ELECTRO-AIM.git
+cd ELECTRO-AIM
+```
 
-   Alternatively, download the repository as a ZIP from GitHub, extract it to a short path, and open PowerShell in the extracted folder.
+Alternatively, download the repository as a ZIP from GitHub, extract it to a short path such as `C:\ELECTRO-AIM`, and open PowerShell in the extracted `ELECTRO-AIM` folder.
 
 2. Create a virtual environment:
 
-   ```powershell
-   py -m venv .venv
-   ```
+```powershell
+py -m venv .venv
+```
 
 3. Activate the environment:
 
-   ```powershell
-   .\.venv\Scripts\Activate.ps1
-   ```
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
 
-   If you use Command Prompt instead of PowerShell, run:
+If you use Command Prompt instead of PowerShell, run:
 
-   ```bat
-   .venv\Scripts\activate.bat
-   ```
+```bat
+.venv\Scripts\activate.bat
+```
 
 4. Upgrade `pip` and install the Python dependencies:
 
-   ```powershell
-   python -m pip install --upgrade pip
-   python -m pip install -r requirements.txt
-   ```
+```powershell
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
 
-### Alternative: included Windows batch installer
+### Alternative: Included Windows Batch Installer
 
-From File Explorer, open the `Application` folder and double-click `INSTALL.bat`. This installs the required Python packages for the Python interpreter selected by the Windows `py` launcher. Use the virtual-environment procedure above when you want the project dependencies isolated from other Python projects.
+From File Explorer, open the `Application` folder and double-click `INSTALL.bat`. This installs the required Python packages for the Python interpreter selected by the Windows `py` launcher.
 
-## Optional Tesseract OCR setup
+Use the virtual-environment procedure above when you want the project dependencies isolated from other Python projects.
+
+## Optional Tesseract OCR Setup
 
 PDF text extraction works without Tesseract when the PDF contains readable embedded text. For scanned drawings or OCR fallback:
 
@@ -120,9 +131,9 @@ PDF text extraction works without Tesseract when the PDF contains readable embed
 2. Add the folder containing `tesseract.exe` to the Windows `PATH`, or set `TESSERACT_EXE` near the top of `Application/pdf.py` to its full path.
 3. Restart the application after changing `PATH`.
 
-## Starting the application
+## Starting the Application
 
-### From the virtual environment
+### From the Virtual Environment
 
 From the repository root, activate the environment if it is not already active and run:
 
@@ -133,11 +144,11 @@ python .\Application\main.py
 
 The graphical launcher should open. Keep all files in the `Application` directory together because the launcher calls the companion scripts by filename.
 
-### With the included batch launcher
+### With the Included Batch Launcher
 
 After running `Application\INSTALL.bat`, double-click `Application\RUN.bat`. A console window remains open so startup errors and script output are visible.
 
-## Before using ELECTRO or SolidWorks automation
+## Before Using ELECTRO or SolidWorks Automation
 
 1. Confirm that ELECTRO and/or SolidWorks is installed and opens normally on the computer.
 2. Open the applicable ELECTRO model or SolidWorks assembly before running a workflow that connects to it.
@@ -150,7 +161,7 @@ The application stores generated and imported artifacts under:
 Application\ELECTRO_Data_Collected\<design_id>\
 ```
 
-## Typical workflow
+## Typical Workflow
 
 1. Create or select a design profile.
 2. Extract geometry from SolidWorks or ELECTRO.
@@ -166,11 +177,11 @@ Application\ELECTRO_Data_Collected\<design_id>\
 - **`ModuleNotFoundError`:** Activate `.venv`, then rerun `python -m pip install -r requirements.txt`.
 - **`py` is not recognized:** Reinstall Python from python.org and enable the Python launcher, or use `python` in place of `py`.
 - **PowerShell blocks activation:** Use Command Prompt with `.venv\Scripts\activate.bat`, or run the virtual environment's interpreter directly: `.\.venv\Scripts\python.exe .\Application\main.py`.
-- **ELECTRO or SolidWorks COM connection fails:** Confirm the application is installed, licensed, open, and compatible with the Python/Windows architecture in use.
+- **ELECTRO or SolidWorks COM connection fails:** Confirm the application is installed, licensed, open, and compatible with the Python and Windows architecture in use.
 - **OCR is unavailable:** Confirm `pytesseract` is installed and that `tesseract.exe` is on `PATH` or configured through `TESSERACT_EXE` in `Application/pdf.py`.
 - **A companion script cannot be found:** Keep the Python scripts together in the `Application` folder and start the application using `main.py` or `RUN.bat`.
 
-## Project goals
+## Project Goals
 
 The long-term goal is to build an engineering assistant capable of:
 
@@ -179,6 +190,6 @@ The long-term goal is to build an engineering assistant capable of:
 - Recommending design improvements.
 - Reducing the number of expensive simulations required during high-voltage bushing development.
 
-## Current development status
+## Current Development Status
 
 Current work focuses on data collection, feature engineering, model training and validation, and the assistive recommendation system. Planned work includes larger training datasets, recommendation-engine improvements, deep-learning experiments, and final model-architecture selection.
