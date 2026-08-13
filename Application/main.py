@@ -482,7 +482,8 @@ class WorkflowGUI(tk.Tk):
                 "applies localized-stress and feasibility gates, and reports separate "
                 "direction, magnitude, outcome, and domain-support confidence. "
                 "Every option still requires ELECTRO validation. "
-                "Active design selects the input-vector row used for redesign. "
+                "Active design selects the input-vector row used for pass/fail "
+                "prediction and redesign. "
                 "Training creates a timestamped run folder."
             ),
             wraplength=1050,
@@ -1094,12 +1095,25 @@ class WorkflowGUI(tk.Tk):
         try:
             bundle = self._require_entry_path(self.ml_bundle_var, "a model bundle")
             data = self._require_entry_path(self.ml_data_var, "an input vector")
+            selected_design = self.ml_active_design_var.get().strip()
+            if not selected_design or selected_design not in self.ml_design_rows:
+                raise ValueError(
+                    "Select an active design. Use 'Load designs' after choosing "
+                    "the input vector."
+                )
+            self._on_ml_design_selected()
+            row_index = self._validate_nonnegative_int(
+                self.ml_row_var.get(), "Row index"
+            )
+            design_label = selected_design.rsplit("  [row ", 1)[0]
             output_directory = self._output_directory()
             output = output_directory / "electro_predictions.csv"
             args = [
                 "predict",
                 "--bundle", bundle,
                 "--data", data,
+                "--row-index", row_index,
+                "--design-label", design_label,
                 "--perspective", self.ml_perspective_var.get(),
                 "--output", str(output),
             ]
